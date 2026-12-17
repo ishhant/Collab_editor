@@ -1,54 +1,43 @@
 import { useState, useEffect, useRef } from 'react';
-import { useParams } from 'react-router-dom';
+import { useParams, useNavigate } from 'react-router-dom';
+import { GoogleLogin } from '@react-oauth/google';
 import { Navbar } from '../components/Navbar';
 import { Sidebar } from '../components/Sidebar';
 import type { FileItem } from '../components/Sidebar';
 import { Editor } from '../components/Editor';
+import { useAuth } from '../context/AuthContext';
 
 export interface ActiveUser {
   id: string;
   name: string;
   color: string;
+  picture?: string;
 }
 
 export const Room = () => {
   const { roomId } = useParams<{ roomId: string }>();
+  const navigate = useNavigate();
+  const { user, token, isAuthLoading, loginWithGoogle, logout } = useAuth();
 
   const [files, setFiles] = useState<FileItem[]>([]);
   const [activeFileId, setActiveFileId] = useState<string>('1');
   const [isSidebarOpen, setIsSidebarOpen] = useState<boolean>(true);
   const [isLoading, setIsLoading] = useState<boolean>(true);
-  
-  const [userName, setUserName] = useState<string>('');
-  const [showNamePrompt, setShowNamePrompt] = useState<boolean>(false);
-  const [tempName, setTempName] = useState<string>('');
-  
+  const [authError, setAuthError] = useState<string>('');
+
   const [activeUsers, setActiveUsers] = useState<ActiveUser[]>([]);
 
   const socketRef = useRef<WebSocket | null>(null);
+  const hasGoogleClientId = Boolean(import.meta.env.VITE_GOOGLE_CLIENT_ID);
 
   useEffect(() => {
-    const savedName = localStorage.getItem('userName');
-    if (savedName) {
-      setUserName(savedName);
-    } else {
-      setShowNamePrompt(true);
+    if (isAuthLoading) return;
+    if (!user || !token) {
       setIsLoading(false);
+      return;
     }
-  }, []);
 
-  const handleNameSubmit = () => {
-    if (tempName.trim()) {
-      localStorage.setItem('userName', tempName.trim());
-      setUserName(tempName.trim());
-      setShowNamePrompt(false);
-      setIsLoading(true);
-    }
-  };
-
-  useEffect(() => {
-    if (!userName) return;
-
+    setIsLoading(true);
     const API_URL = import.meta.env.VITE_API_URL || 'http://localhost:3003';
     const WS_URL = import.meta.env.VITE_WS_URL || 'ws://localhost:3003';
 
@@ -56,7 +45,15 @@ export const Room = () => {
 
     const fetchRoomData = async () => {
       try {
-        const response = await fetch(`${cleanApiUrl}/api/room/${roomId}`);
+        const response = await fetch(`${cleanApiUrl}/api/room/${roomId}`, {
+          headers: {
+            Authorization: `Bearer ${token}`
+          }
+        });
+        if (response.status === 401) {
+          logout();
+          return;
+        }
         if (!response.ok) throw new Error('Network response was not ok');
         const data = await response.json();
         setFiles(data.files);
@@ -66,7 +63,7 @@ export const Room = () => {
         setIsLoading(false);
       }
     };
-    
+
     fetchRoomData();
 
     console.log(`Attempting to connect to WebSocket on ${WS_URL}...`);
@@ -78,7 +75,8 @@ export const Room = () => {
       ws.send(JSON.stringify({
         type: 'join',
         roomId,
-        userName
+        userName: user.name,
+        userPicture: user.picture || ''
       }));
     };
 
@@ -89,7 +87,7 @@ export const Room = () => {
     ws.onmessage = (event) => {
       const data = JSON.parse(event.data);
       console.log("Received from server:", data);
-      
+
       if (data.type === 'code_change') {
         setFiles(prev => prev.map(file => {
           if (file.id === data.fileId) {
@@ -106,36 +104,72 @@ export const Room = () => {
       console.log("Disconnecting WebSocket...");
       ws.close();
     };
-  }, [roomId, userName]);
+  }, [roomId, user, token, isAuthLoading]);
 
-  if (showNamePrompt) {
+  const handleLogout = () => {
+    logout();
+    navigate('/');
+  };
+
+  if (isAuthLoading) {
     return (
-      <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', height: '100vh', backgroundColor: '#1e1e1e', color: 'white' }}>
-        <h2 style={{ marginBottom: '20px', color: '#61afef' }}>Join Workspace</h2>
-        <input
-          type="text"
-          placeholder="Enter your name..."
-          value={tempName}
-          onChange={(e) => setTempName(e.target.value)}
-          onKeyDown={(e) => e.key === 'Enter' && handleNameSubmit()}
-          style={{
-            padding: '12px 20px',
-            fontSize: '16px',
-            borderRadius: '8px',
-            border: '1px solid #3e4451',
-            backgroundColor: '#282c34',
-            color: 'white',
-            marginBottom: '20px',
-            width: '250px',
-            outline: 'none'
-          }}
-        />
-        <button 
-          onClick={handleNameSubmit}
-          style={{ padding: '10px 24px', fontSize: '1rem', backgroundColor: '#98c379', color: '#1e1e1e', border: 'none', borderRadius: '8px', cursor: 'pointer', fontWeight: 'bold' }}
-        >
-          Join Room
-        </button>
+      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', height: '100vh', backgroundColor: '#1e1e1e', color: 'white' }}>
+        <h2>Loading Workspace...</h2>
+      </div>
+    );
+  }
+
+  if (!user || !token) {
+    return (
+      <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', height: '100vh', backgroundColor: '#1e1e1e', color: 'white', padding: '20px' }}>
+        <div style={{
+          display: 'flex',
+          flexDirection: 'column',
+          alignItems: 'center',
+          backgroundColor: '#282c34',
+          padding: '28px',
+          borderRadius: '12px',
+          border: '1px solid #3e4451',
+          width: '100%',
+          maxWidth: '340px',
+          gap: '16px'
+        }}>
+          <h2 style={{ margin: 0, color: '#61afef' }}>Sign in Required</h2>
+          <p style={{ margin: 0, fontSize: '14px', color: '#abb2bf', textAlign: 'center' }}>
+            Please sign in with Google to access this workspace
+          </p>
+
+          {hasGoogleClientId ? (
+            <div style={{ display: 'flex', justifyContent: 'center', width: '100%' }}>
+              <GoogleLogin
+                onSuccess={async (credentialResponse) => {
+                  if (credentialResponse.credential) {
+                    try {
+                      setAuthError('');
+                      await loginWithGoogle(credentialResponse.credential);
+                    } catch (err) {
+                      setAuthError(err instanceof Error ? err.message : 'Login failed');
+                    }
+                  }
+                }}
+                onError={() => setAuthError('Google Sign-In failed')}
+                theme="filled_black"
+                shape="pill"
+                text="continue_with"
+              />
+            </div>
+          ) : (
+            <div style={{ fontSize: '12px', color: '#d19a66', textAlign: 'center' }}>
+              Add VITE_GOOGLE_CLIENT_ID in client/.env to enable Google Login
+            </div>
+          )}
+
+          {authError && (
+            <div style={{ color: '#e06c75', fontSize: '13px', textAlign: 'center' }}>
+              {authError}
+            </div>
+          )}
+        </div>
       </div>
     );
   }
@@ -170,8 +204,13 @@ export const Room = () => {
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', height: '100vh', width: '100vw', backgroundColor: '#1e1e1e', color: 'white', overflow: 'hidden' }}>
-      <Navbar roomName={`${roomId} / ${activeFile.name}`} activeUsers={activeUsers} />
-      
+      <Navbar
+        roomName={`${roomId} / ${activeFile.name}`}
+        activeUsers={activeUsers}
+        isLoggedIn={true}
+        onLogout={handleLogout}
+      />
+
       <div style={{ flex: 1, display: 'flex', overflow: 'hidden' }}>
         <Sidebar
           files={files}
@@ -180,7 +219,7 @@ export const Room = () => {
           isOpen={isSidebarOpen}
           onToggle={() => setIsSidebarOpen(prev => !prev)}
         />
-        
+
         <main style={{ flex: 1, display: 'flex', flexDirection: 'column', padding: '16px', overflow: 'hidden' }}>
           <Editor
             language={activeFile.language}

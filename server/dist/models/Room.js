@@ -13,6 +13,7 @@ const fileSchema = new mongoose_1.default.Schema({
 });
 const roomSchema = new mongoose_1.default.Schema({
     roomId: { type: String, required: true, unique: true },
+    createdBy: { type: mongoose_1.default.Schema.Types.ObjectId, ref: 'User' },
     files: [fileSchema]
 }, { timestamps: true });
 exports.RoomModel = mongoose_1.default.model('Room', roomSchema);

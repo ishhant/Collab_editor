@@ -1,15 +1,37 @@
 import 'dotenv/config';
 import express from 'express';
+import type { Request, Response, NextFunction } from 'express';
 import cors from 'cors';
 import { WebSocketServer, WebSocket } from 'ws';
 import http from 'http';
+import crypto from 'crypto';
 import mongoose from 'mongoose';
+import { OAuth2Client } from 'google-auth-library';
+import jwt from 'jsonwebtoken';
 import { RoomModel } from './models/Room';
+import { UserModel } from './models/User';
+
+interface JwtPayload {
+  userId: string;
+  name: string;
+  email: string;
+  picture: string;
+}
+
+interface AuthenticatedRequest extends Request {
+  user?: JwtPayload;
+}
 
 const app = express();
 app.use(cors());
+app.use(express.json());
 
 const MONGODB_URI = process.env.MONGODB_URI || '';
+const GOOGLE_CLIENT_ID = process.env.GOOGLE_CLIENT_ID || '';
+const JWT_SECRET = process.env.JWT_SECRET || 'cosync-dev-secret-change-in-production';
+
+const googleClient = new OAuth2Client(GOOGLE_CLIENT_ID);
+
 mongoose.connect(MONGODB_URI)
   .then(() => console.log('Connected to MongoDB Successfully!'))
   .catch(err => console.error('MongoDB Connection Error:', err));
@@ -22,30 +44,121 @@ const DEFAULT_FILES = [
   { id: '5', name: 'data.json', language: 'json', content: '{\n  "appName": "CoSync",\n  "status": "Active"\n}' }
 ];
 
+const requireAuth = (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
+  const authHeader = req.headers.authorization;
+  if (!authHeader || !authHeader.startsWith('Bearer ')) {
+    res.status(401).json({ error: 'Authentication required' });
+    return;
+  }
+
+  const token = authHeader.split(' ')[1];
+  try {
+    const decoded = jwt.verify(token, JWT_SECRET) as JwtPayload;
+    req.user = decoded;
+    next();
+  } catch {
+    res.status(401).json({ error: 'Invalid or expired token' });
+  }
+};
+
 app.get('/', (req, res) => {
   res.send('Hello from the CoSync Backend!');
 });
 
-app.get('/api/room/:roomId', async (req, res) => {
+app.post('/api/auth/google', async (req, res) => {
   try {
-    const { roomId } = req.params;
+    const { credential } = req.body;
+    if (!credential) {
+      res.status(400).json({ error: 'Missing Google credential' });
+      return;
+    }
+
+    if (!GOOGLE_CLIENT_ID) {
+      res.status(500).json({ error: 'GOOGLE_CLIENT_ID is not configured on the server' });
+      return;
+    }
+
+    const ticket = await googleClient.verifyIdToken({
+      idToken: credential,
+      audience: GOOGLE_CLIENT_ID
+    });
+
+    const payload = ticket.getPayload();
+    if (!payload || !payload.sub || !payload.email) {
+      res.status(401).json({ error: 'Invalid Google token' });
+      return;
+    }
+
+    let user = await UserModel.findOne({ googleId: payload.sub });
+    if (!user) {
+      user = await UserModel.create({
+        googleId: payload.sub,
+        name: payload.name || payload.email.split('@')[0],
+        email: payload.email,
+        picture: payload.picture || ''
+      });
+    } else {
+      user.name = payload.name || user.name;
+      user.picture = payload.picture || user.picture;
+      await user.save();
+    }
+
+    const token = jwt.sign(
+      {
+        userId: user._id.toString(),
+        name: user.name,
+        email: user.email,
+        picture: user.picture
+      },
+      JWT_SECRET,
+      { expiresIn: '7d' }
+    );
+
+    res.json({
+      token,
+      user: {
+        id: user._id.toString(),
+        name: user.name,
+        email: user.email,
+        picture: user.picture
+      }
+    });
+  } catch (error) {
+    console.error('Google auth error:', error);
+    res.status(401).json({ error: 'Google authentication failed' });
+  }
+});
+
+app.get('/api/auth/me', requireAuth, (req: AuthenticatedRequest, res) => {
+  res.json({
+    user: {
+      id: req.user!.userId,
+      name: req.user!.name,
+      email: req.user!.email,
+      picture: req.user!.picture || ''
+    }
+  });
+});
+
+app.get('/api/room/:roomId', requireAuth, async (req: AuthenticatedRequest, res) => {
+  try {
+    const roomId = Array.isArray(req.params.roomId) ? req.params.roomId[0] : req.params.roomId;
     let room = await RoomModel.findOne({ roomId });
-    
+
     if (!room) {
       room = await RoomModel.create({
         roomId,
+        createdBy: req.user!.userId,
         files: DEFAULT_FILES
       });
     }
-    
+
     res.json(room);
   } catch (error) {
     console.error('Error fetching room:', error);
     res.status(500).json({ error: 'Failed to fetch room data' });
   }
 });
-
-import crypto from 'crypto';
 
 const server = http.createServer(app);
 const wss = new WebSocketServer({ server });
@@ -54,6 +167,7 @@ interface UserData {
   id: string;
   name: string;
   color: string;
+  picture: string;
 }
 
 const rooms = new Map<string, Map<WebSocket, UserData>>();
@@ -68,7 +182,7 @@ const broadcastRoomUsers = (roomId: string) => {
   if (!roomClients) return;
 
   const users = Array.from(roomClients.values());
-  
+
   roomClients.forEach((userData, client) => {
     if (client.readyState === WebSocket.OPEN) {
       client.send(JSON.stringify({
@@ -88,23 +202,25 @@ wss.on('connection', (ws) => {
 
     if (data.type === 'join') {
       currentRoom = data.roomId;
-      const userName = data.userName || 'Anonymous';
-      
+      const userName = data.userName || 'User';
+      const userPicture = data.userPicture || '';
+
       if (!rooms.has(currentRoom)) {
         rooms.set(currentRoom, new Map());
       }
-      
-      const userData = {
+
+      const userData: UserData = {
         id: crypto.randomUUID(),
         name: userName,
-        color: getRandomColor()
+        color: getRandomColor(),
+        picture: userPicture
       };
-      
+
       rooms.get(currentRoom)!.set(ws, userData);
       console.log(`User ${userName} joined room: ${currentRoom}. Total users: ${rooms.get(currentRoom)!.size}`);
-      
+
       broadcastRoomUsers(currentRoom);
-    } 
+    }
     else if (data.type === 'code_change') {
       const roomClients = rooms.get(currentRoom);
       if (roomClients) {
@@ -135,9 +251,9 @@ wss.on('connection', (ws) => {
       const roomClients = rooms.get(currentRoom)!;
       const userData = roomClients.get(ws);
       console.log(`Client ${userData?.name} disconnected from room: ${currentRoom}`);
-      
+
       roomClients.delete(ws);
-      
+
       if (roomClients.size === 0) {
         rooms.delete(currentRoom);
       } else {

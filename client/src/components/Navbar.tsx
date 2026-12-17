@@ -4,9 +4,11 @@ import type { ActiveUser } from '../pages/Room';
 interface NavbarProps {
   roomName?: string;
   activeUsers?: ActiveUser[];
+  isLoggedIn?: boolean;
+  onLogout?: () => void;
 }
 
-export const Navbar = ({ roomName = 'workspace / main.js', activeUsers = [] }: NavbarProps) => {
+export const Navbar = ({ roomName = 'workspace / main.js', activeUsers = [], isLoggedIn = false, onLogout }: NavbarProps) => {
   const [copied, setCopied] = useState(false);
 
   const handleShare = () => {
@@ -51,28 +53,47 @@ export const Navbar = ({ roomName = 'workspace / main.js', activeUsers = [] }: N
       <div style={{ display: 'flex', alignItems: 'center', gap: '16px' }}>
         <div style={{ display: 'flex', alignItems: 'center' }}>
           {activeUsers.map((user, index) => (
-            <div 
-              key={user.id}
-              title={user.name}
-              style={{
-                width: '30px',
-                height: '30px',
-                borderRadius: '50%',
-                backgroundColor: user.color,
-                color: '#1e2227',
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'center',
-                fontSize: '12px',
-                fontWeight: 700,
-                border: '2px solid #181a1f',
-                marginLeft: index > 0 ? '-8px' : '0',
-                zIndex: activeUsers.length - index,
-                textTransform: 'uppercase'
-              }}
-            >
-              {user.name.substring(0, 2)}
-            </div>
+            user.picture ? (
+              <img
+                key={user.id}
+                src={user.picture}
+                alt={user.name}
+                title={user.name}
+                referrerPolicy="no-referrer"
+                style={{
+                  width: '30px',
+                  height: '30px',
+                  borderRadius: '50%',
+                  objectFit: 'cover',
+                  border: `2px solid ${user.color}`,
+                  marginLeft: index > 0 ? '-8px' : '0',
+                  zIndex: activeUsers.length - index
+                }}
+              />
+            ) : (
+              <div
+                key={user.id}
+                title={user.name}
+                style={{
+                  width: '30px',
+                  height: '30px',
+                  borderRadius: '50%',
+                  backgroundColor: user.color,
+                  color: '#1e2227',
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  fontSize: '12px',
+                  fontWeight: 700,
+                  border: '2px solid #181a1f',
+                  marginLeft: index > 0 ? '-8px' : '0',
+                  zIndex: activeUsers.length - index,
+                  textTransform: 'uppercase'
+                }}
+              >
+                {user.name.substring(0, 2)}
+              </div>
+            )
           ))}
         </div>
 
@@ -91,6 +112,24 @@ export const Navbar = ({ roomName = 'workspace / main.js', activeUsers = [] }: N
         >
           {copied ? 'Copied!' : 'Share Room'}
         </button>
+
+        {isLoggedIn && onLogout && (
+          <button
+            onClick={onLogout}
+            style={{
+              backgroundColor: 'transparent',
+              color: '#e06c75',
+              border: '1px solid #e06c75',
+              borderRadius: '6px',
+              padding: '6px 12px',
+              fontSize: '13px',
+              fontWeight: 600,
+              cursor: 'pointer'
+            }}
+          >
+            Logout
+          </button>
+        )}
       </div>
     </header>
   );

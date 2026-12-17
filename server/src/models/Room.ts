@@ -9,6 +9,7 @@ const fileSchema = new mongoose.Schema({
 
 const roomSchema = new mongoose.Schema({
   roomId: { type: String, required: true, unique: true },
+  createdBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User' },
   files: [fileSchema]
 }, { timestamps: true });
 
