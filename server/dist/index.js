@@ -24,13 +24,21 @@ const googleClient = new google_auth_library_1.OAuth2Client(GOOGLE_CLIENT_ID);
 mongoose_1.default.connect(MONGODB_URI)
     .then(() => console.log('Connected to MongoDB Successfully!'))
     .catch(err => console.error('MongoDB Connection Error:', err));
-const DEFAULT_FILES = [
-    { id: '1', name: 'main.js', language: 'javascript', content: 'console.log("Hello from main.js!");' },
-    { id: '2', name: 'script.py', language: 'python', content: 'print("Hello from script.py!")' },
-    { id: '3', name: 'index.html', language: 'html', content: '<div class="container">\n  <h1>Hello HTML</h1>\n</div>' },
-    { id: '4', name: 'styles.css', language: 'css', content: '.container {\n  color: #61afef;\n}' },
-    { id: '5', name: 'data.json', language: 'json', content: '{\n  "appName": "CoSync",\n  "status": "Active"\n}' }
-];
+const detectLanguage = (fileName) => {
+    const ext = fileName.split('.').pop()?.toLowerCase() || '';
+    switch (ext) {
+        case 'py': return 'python';
+        case 'html':
+        case 'htm': return 'html';
+        case 'css': return 'css';
+        case 'json': return 'json';
+        case 'js':
+        case 'jsx':
+        case 'ts':
+        case 'tsx': return 'javascript';
+        default: return 'text';
+    }
+};
 const requireAuth = (req, res, next) => {
     const authHeader = req.headers.authorization;
     if (!authHeader || !authHeader.startsWith('Bearer ')) {
@@ -115,15 +123,117 @@ app.get('/api/auth/me', requireAuth, (req, res) => {
         }
     });
 });
+app.get('/api/rooms', requireAuth, async (req, res) => {
+    try {
+        const userRooms = await Room_1.RoomModel.find({ createdBy: req.user.userId })
+            .sort({ updatedAt: -1 })
+            .select('roomId name files createdAt updatedAt');
+        res.json({
+            rooms: userRooms.map((room) => ({
+                roomId: room.roomId,
+                name: room.name || 'Untitled Workspace',
+                fileCount: room.files.filter((f) => f.type !== 'folder').length,
+                updatedAt: room.updatedAt
+            }))
+        });
+    }
+    catch (error) {
+        console.error('Error listing rooms:', error);
+        res.status(500).json({ error: 'Failed to fetch workspaces' });
+    }
+});
+app.post('/api/rooms', requireAuth, async (req, res) => {
+    try {
+        const existingCount = await Room_1.RoomModel.countDocuments({ createdBy: req.user.userId });
+        if (existingCount >= 2) {
+            res.status(403).json({ error: 'Workspace limit reached. Maximum 2 workspaces allowed per account.' });
+            return;
+        }
+        const rawName = req.body?.name;
+        const workspaceName = typeof rawName === 'string' && rawName.trim()
+            ? rawName.trim().slice(0, 40)
+            : 'Untitled Workspace';
+        const roomId = crypto_1.default.randomUUID();
+        const room = await Room_1.RoomModel.create({
+            roomId,
+            name: workspaceName,
+            createdBy: req.user.userId,
+            files: []
+        });
+        res.status(201).json({
+            room: {
+                roomId: room.roomId,
+                name: room.name,
+                fileCount: 0,
+                updatedAt: room.updatedAt
+            }
+        });
+    }
+    catch (error) {
+        console.error('Error creating room:', error);
+        res.status(500).json({ error: 'Failed to create workspace' });
+    }
+});
+app.patch('/api/rooms/:roomId', requireAuth, async (req, res) => {
+    try {
+        const roomId = Array.isArray(req.params.roomId) ? req.params.roomId[0] : req.params.roomId;
+        const rawName = typeof req.body?.name === 'string' ? req.body.name.trim().slice(0, 40) : '';
+        if (!rawName) {
+            res.status(400).json({ error: 'Workspace name is required' });
+            return;
+        }
+        const updated = await Room_1.RoomModel.findOneAndUpdate({ roomId, createdBy: req.user.userId }, { $set: { name: rawName } }, { new: true });
+        if (!updated) {
+            res.status(404).json({ error: 'Workspace not found or unauthorized' });
+            return;
+        }
+        res.json({
+            room: {
+                roomId: updated.roomId,
+                name: updated.name,
+                fileCount: updated.files.filter((f) => f.type !== 'folder').length,
+                updatedAt: updated.updatedAt
+            }
+        });
+    }
+    catch (error) {
+        console.error('Error renaming room:', error);
+        res.status(500).json({ error: 'Failed to rename workspace' });
+    }
+});
+app.delete('/api/rooms/:roomId', requireAuth, async (req, res) => {
+    try {
+        const roomId = Array.isArray(req.params.roomId) ? req.params.roomId[0] : req.params.roomId;
+        const deleted = await Room_1.RoomModel.findOneAndDelete({
+            roomId,
+            createdBy: req.user.userId
+        });
+        if (!deleted) {
+            res.status(404).json({ error: 'Workspace not found or unauthorized' });
+            return;
+        }
+        res.json({ success: true });
+    }
+    catch (error) {
+        console.error('Error deleting room:', error);
+        res.status(500).json({ error: 'Failed to delete workspace' });
+    }
+});
 app.get('/api/room/:roomId', requireAuth, async (req, res) => {
     try {
         const roomId = Array.isArray(req.params.roomId) ? req.params.roomId[0] : req.params.roomId;
         let room = await Room_1.RoomModel.findOne({ roomId });
         if (!room) {
+            const existingCount = await Room_1.RoomModel.countDocuments({ createdBy: req.user.userId });
+            if (existingCount >= 2) {
+                res.status(403).json({ error: 'Workspace limit reached. Maximum 2 workspaces allowed per account.' });
+                return;
+            }
             room = await Room_1.RoomModel.create({
                 roomId,
+                name: 'Untitled Workspace',
                 createdBy: req.user.userId,
-                files: DEFAULT_FILES
+                files: []
             });
         }
         res.json(room);
@@ -133,9 +243,149 @@ app.get('/api/room/:roomId', requireAuth, async (req, res) => {
         res.status(500).json({ error: 'Failed to fetch room data' });
     }
 });
+app.post('/api/room/:roomId/files', requireAuth, async (req, res) => {
+    try {
+        const roomId = Array.isArray(req.params.roomId) ? req.params.roomId[0] : req.params.roomId;
+        const rawName = typeof req.body?.name === 'string' ? req.body.name.trim().replace(/^\/+|\/+$/g, '') : '';
+        const itemType = req.body?.type === 'folder' ? 'folder' : 'file';
+        if (!rawName) {
+            res.status(400).json({ error: 'Name is required' });
+            return;
+        }
+        const room = await Room_1.RoomModel.findOne({ roomId });
+        if (!room) {
+            res.status(404).json({ error: 'Workspace not found' });
+            return;
+        }
+        const duplicate = room.files.some((f) => f.name.toLowerCase() === rawName.toLowerCase() && f.type === itemType);
+        if (duplicate) {
+            res.status(409).json({ error: `${itemType === 'folder' ? 'Folder' : 'File'} already exists` });
+            return;
+        }
+        const newItem = {
+            id: crypto_1.default.randomUUID(),
+            name: rawName,
+            type: itemType,
+            language: itemType === 'folder' ? 'text' : detectLanguage(rawName),
+            content: ''
+        };
+        room.files.push(newItem);
+        await room.save();
+        broadcastFilesSync(roomId, room.files);
+        res.status(201).json({ item: newItem, files: room.files });
+    }
+    catch (error) {
+        console.error('Error creating file/folder:', error);
+        res.status(500).json({ error: 'Failed to create item' });
+    }
+});
+app.patch('/api/room/:roomId/files/:fileId', requireAuth, async (req, res) => {
+    try {
+        const roomId = Array.isArray(req.params.roomId) ? req.params.roomId[0] : req.params.roomId;
+        const fileId = Array.isArray(req.params.fileId) ? req.params.fileId[0] : req.params.fileId;
+        const rawName = typeof req.body?.name === 'string' ? req.body.name.trim().replace(/^\/+|\/+$/g, '') : '';
+        if (!rawName) {
+            res.status(400).json({ error: 'Name is required' });
+            return;
+        }
+        const room = await Room_1.RoomModel.findOne({ roomId });
+        if (!room) {
+            res.status(404).json({ error: 'Workspace not found' });
+            return;
+        }
+        const target = room.files.find((f) => f.id === fileId);
+        if (!target) {
+            res.status(404).json({ error: 'Item not found' });
+            return;
+        }
+        const duplicate = room.files.some((f) => f.id !== fileId && f.type === target.type && f.name.toLowerCase() === rawName.toLowerCase());
+        if (duplicate) {
+            res.status(409).json({ error: `${target.type === 'folder' ? 'Folder' : 'File'} already exists` });
+            return;
+        }
+        if (target.type === 'folder') {
+            const oldPrefix = `${target.name}/`;
+            const newPrefix = `${rawName}/`;
+            room.files.forEach((f) => {
+                if (f.id === fileId) {
+                    f.name = rawName;
+                }
+                else if (f.name.startsWith(oldPrefix)) {
+                    f.name = `${newPrefix}${f.name.slice(oldPrefix.length)}`;
+                }
+            });
+        }
+        else {
+            target.name = rawName;
+            target.language = detectLanguage(rawName);
+        }
+        await room.save();
+        broadcastFilesSync(roomId, room.files);
+        res.json({ files: room.files });
+    }
+    catch (error) {
+        console.error('Error renaming file/folder:', error);
+        res.status(500).json({ error: 'Failed to rename item' });
+    }
+});
+app.delete('/api/room/:roomId/files/:fileId', requireAuth, async (req, res) => {
+    try {
+        const roomId = Array.isArray(req.params.roomId) ? req.params.roomId[0] : req.params.roomId;
+        const fileId = Array.isArray(req.params.fileId) ? req.params.fileId[0] : req.params.fileId;
+        const room = await Room_1.RoomModel.findOne({ roomId });
+        if (!room) {
+            res.status(404).json({ error: 'Workspace not found' });
+            return;
+        }
+        const target = room.files.find((f) => f.id === fileId);
+        if (!target) {
+            res.status(404).json({ error: 'Item not found' });
+            return;
+        }
+        if (target.type === 'folder') {
+            const folderPrefix = `${target.name}/`;
+            room.files.pull(...room.files.filter((f) => f.id === fileId || f.name.startsWith(folderPrefix)).map((f) => f._id));
+        }
+        else {
+            room.files.pull(target._id);
+        }
+        await room.save();
+        broadcastFilesSync(roomId, room.files);
+        res.json({ files: room.files });
+    }
+    catch (error) {
+        console.error('Error deleting file/folder:', error);
+        res.status(500).json({ error: 'Failed to delete item' });
+    }
+});
 const server = http_1.default.createServer(app);
 const wss = new ws_1.WebSocketServer({ server });
 const rooms = new Map();
+const pendingSaves = new Map();
+const flushFileSave = async (saveKey) => {
+    const entry = pendingSaves.get(saveKey);
+    if (!entry)
+        return;
+    clearTimeout(entry.timer);
+    pendingSaves.delete(saveKey);
+    try {
+        await Room_1.RoomModel.updateOne({ roomId: entry.roomId, "files.id": entry.fileId }, { $set: { "files.$.content": entry.content } });
+        const roomClients = rooms.get(entry.roomId);
+        if (roomClients) {
+            roomClients.forEach((userData, client) => {
+                if (client.readyState === ws_1.WebSocket.OPEN) {
+                    client.send(JSON.stringify({
+                        type: 'file_saved',
+                        fileId: entry.fileId
+                    }));
+                }
+            });
+        }
+    }
+    catch (error) {
+        console.error("Failed to save to database:", error);
+    }
+};
 const getRandomColor = () => {
     const colors = ['#e06c75', '#98c379', '#d19a66', '#61afef', '#c678dd', '#56b6c2'];
     return colors[Math.floor(Math.random() * colors.length)];
@@ -150,6 +400,19 @@ const broadcastRoomUsers = (roomId) => {
             client.send(JSON.stringify({
                 type: 'room_users',
                 users
+            }));
+        }
+    });
+};
+const broadcastFilesSync = (roomId, files) => {
+    const roomClients = rooms.get(roomId);
+    if (!roomClients)
+        return;
+    roomClients.forEach((userData, client) => {
+        if (client.readyState === ws_1.WebSocket.OPEN) {
+            client.send(JSON.stringify({
+                type: 'files_sync',
+                files
             }));
         }
     });
@@ -189,11 +452,51 @@ wss.on('connection', (ws) => {
                     }
                 });
             }
-            try {
-                await Room_1.RoomModel.updateOne({ roomId: currentRoom, "files.id": data.fileId }, { $set: { "files.$.content": data.content } });
+            const saveKey = `${currentRoom}:${data.fileId}`;
+            const existing = pendingSaves.get(saveKey);
+            if (existing) {
+                clearTimeout(existing.timer);
             }
-            catch (error) {
-                console.error("Failed to save to database:", error);
+            const timer = setTimeout(() => {
+                flushFileSave(saveKey);
+            }, 800);
+            pendingSaves.set(saveKey, {
+                timer,
+                roomId: currentRoom,
+                fileId: data.fileId,
+                content: data.content
+            });
+        }
+        else if (data.type === 'save_file') {
+            const saveKey = `${currentRoom}:${data.fileId}`;
+            if (pendingSaves.has(saveKey)) {
+                await flushFileSave(saveKey);
+            }
+            else {
+                try {
+                    await Room_1.RoomModel.updateOne({ roomId: currentRoom, "files.id": data.fileId }, { $set: { "files.$.content": data.content } });
+                    if (ws.readyState === ws_1.WebSocket.OPEN) {
+                        ws.send(JSON.stringify({ type: 'file_saved', fileId: data.fileId }));
+                    }
+                }
+                catch (error) {
+                    console.error("Failed to save to database:", error);
+                }
+            }
+        }
+        else if (data.type === 'typing') {
+            const roomClients = rooms.get(currentRoom);
+            if (roomClients) {
+                const sender = roomClients.get(ws);
+                roomClients.forEach((userData, client) => {
+                    if (client !== ws && client.readyState === ws_1.WebSocket.OPEN) {
+                        client.send(JSON.stringify({
+                            type: 'user_typing',
+                            fileId: data.fileId,
+                            userName: sender?.name || data.userName || 'Someone'
+                        }));
+                    }
+                });
             }
         }
     });
@@ -204,6 +507,11 @@ wss.on('connection', (ws) => {
             console.log(`Client ${userData?.name} disconnected from room: ${currentRoom}`);
             roomClients.delete(ws);
             if (roomClients.size === 0) {
+                for (const saveKey of Array.from(pendingSaves.keys())) {
+                    if (saveKey.startsWith(`${currentRoom}:`)) {
+                        flushFileSave(saveKey);
+                    }
+                }
                 rooms.delete(currentRoom);
             }
             else {

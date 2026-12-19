@@ -1,15 +1,29 @@
 import { useState } from 'react';
+import { useNavigate } from 'react-router-dom';
 import type { ActiveUser } from '../pages/Room';
+import type { AuthUser } from '../context/AuthContext';
 
 interface NavbarProps {
   roomName?: string;
   activeUsers?: ActiveUser[];
-  isLoggedIn?: boolean;
+  showShare?: boolean;
+  showDashboardLink?: boolean;
+  user?: AuthUser | null;
+  onDownloadZip?: () => void;
   onLogout?: () => void;
 }
 
-export const Navbar = ({ roomName = 'workspace / main.js', activeUsers = [], isLoggedIn = false, onLogout }: NavbarProps) => {
+export const Navbar = ({
+  roomName = 'Workspaces',
+  activeUsers = [],
+  showShare = false,
+  showDashboardLink = false,
+  user = null,
+  onDownloadZip,
+  onLogout
+}: NavbarProps) => {
   const [copied, setCopied] = useState(false);
+  const navigate = useNavigate();
 
   const handleShare = () => {
     navigator.clipboard.writeText(window.location.href);
@@ -19,115 +33,204 @@ export const Navbar = ({ roomName = 'workspace / main.js', activeUsers = [], isL
 
   return (
     <header style={{
+      height: '48px',
+      minHeight: '48px',
       display: 'flex',
       alignItems: 'center',
       justifyContent: 'space-between',
-      padding: '12px 24px',
-      backgroundColor: '#181a1f',
-      borderBottom: '1px solid #282c34',
-      color: '#ffffff'
+      padding: '0 20px',
+      backgroundColor: '#0c0c0e',
+      borderBottom: '1px solid #222226',
+      color: '#fafafa'
     }}>
-      <div style={{ display: 'flex', alignItems: 'center', gap: '16px' }}>
-        <div style={{ display: 'flex', alignItems: 'center', gap: '8px', fontWeight: 700, fontSize: '18px' }}>
+      <div style={{ display: 'flex', alignItems: 'center', gap: '12px', minWidth: 0 }}>
+        <div
+          onClick={() => navigate('/')}
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            gap: '8px',
+            fontWeight: 600,
+            fontSize: '14px',
+            letterSpacing: '-0.2px',
+            cursor: 'pointer',
+            flexShrink: 0,
+            color: '#fafafa'
+          }}
+        >
           <span style={{
-            width: '10px',
-            height: '10px',
-            borderRadius: '50%',
-            backgroundColor: '#98c379',
-            display: 'inline-block'
-          }} />
-          <span style={{ color: '#61afef' }}>CoSync</span>
+            width: '18px',
+            height: '18px',
+            borderRadius: '4px',
+            backgroundColor: '#fafafa',
+            color: '#09090b',
+            display: 'inline-flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            fontSize: '11px',
+            fontWeight: 800
+          }}>
+            C
+          </span>
+          <span>CoSync</span>
         </div>
 
-        <div style={{
-          height: '16px',
-          width: '1px',
-          backgroundColor: '#3e4451'
-        }} />
+        <span style={{ color: '#3f3f46', fontSize: '14px' }}>/</span>
 
-        <span style={{ color: '#abb2bf', fontSize: '14px', fontFamily: 'monospace' }}>
+        {showDashboardLink && (
+          <>
+            <button
+              onClick={() => navigate('/')}
+              className="cs-btn-ghost"
+              style={{
+                padding: '4px 8px',
+                fontSize: '13px',
+                flexShrink: 0
+              }}
+            >
+              Workspaces
+            </button>
+            <span style={{ color: '#3f3f46', fontSize: '14px' }}>/</span>
+          </>
+        )}
+
+        <span style={{
+          color: '#a1a1aa',
+          fontSize: '13px',
+          whiteSpace: 'nowrap',
+          overflow: 'hidden',
+          textOverflow: 'ellipsis'
+        }}>
           {roomName}
         </span>
       </div>
 
-      <div style={{ display: 'flex', alignItems: 'center', gap: '16px' }}>
-        <div style={{ display: 'flex', alignItems: 'center' }}>
-          {activeUsers.map((user, index) => (
-            user.picture ? (
-              <img
-                key={user.id}
-                src={user.picture}
-                alt={user.name}
-                title={user.name}
-                referrerPolicy="no-referrer"
-                style={{
-                  width: '30px',
-                  height: '30px',
-                  borderRadius: '50%',
-                  objectFit: 'cover',
-                  border: `2px solid ${user.color}`,
-                  marginLeft: index > 0 ? '-8px' : '0',
-                  zIndex: activeUsers.length - index
-                }}
-              />
-            ) : (
-              <div
-                key={user.id}
-                title={user.name}
-                style={{
-                  width: '30px',
-                  height: '30px',
-                  borderRadius: '50%',
-                  backgroundColor: user.color,
-                  color: '#1e2227',
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'center',
-                  fontSize: '12px',
-                  fontWeight: 700,
-                  border: '2px solid #181a1f',
-                  marginLeft: index > 0 ? '-8px' : '0',
-                  zIndex: activeUsers.length - index,
-                  textTransform: 'uppercase'
-                }}
-              >
-                {user.name.substring(0, 2)}
-              </div>
-            )
-          ))}
-        </div>
+      <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexShrink: 0 }}>
+        {activeUsers.length > 0 && (
+          <div style={{ display: 'flex', alignItems: 'center', marginRight: '4px' }}>
+            {activeUsers.map((activeUser, index) => (
+              activeUser.picture ? (
+                <img
+                  key={activeUser.id}
+                  src={activeUser.picture}
+                  alt={activeUser.name}
+                  title={activeUser.name}
+                  referrerPolicy="no-referrer"
+                  style={{
+                    width: '26px',
+                    height: '26px',
+                    borderRadius: '50%',
+                    objectFit: 'cover',
+                    border: `2px solid ${activeUser.color}`,
+                    marginLeft: index > 0 ? '-6px' : '0',
+                    zIndex: activeUsers.length - index
+                  }}
+                />
+              ) : (
+                <div
+                  key={activeUser.id}
+                  title={activeUser.name}
+                  style={{
+                    width: '26px',
+                    height: '26px',
+                    borderRadius: '50%',
+                    backgroundColor: activeUser.color,
+                    color: '#09090b',
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    fontSize: '10px',
+                    fontWeight: 700,
+                    border: '2px solid #0c0c0e',
+                    marginLeft: index > 0 ? '-6px' : '0',
+                    zIndex: activeUsers.length - index,
+                    textTransform: 'uppercase'
+                  }}
+                >
+                  {activeUser.name.substring(0, 2)}
+                </div>
+              )
+            ))}
+          </div>
+        )}
 
-        <button
-          onClick={handleShare}
-          style={{
-            backgroundColor: copied ? '#98c379' : '#61afef',
-            color: '#1e2227',
-            border: 'none',
-            borderRadius: '6px',
-            padding: '6px 14px',
-            fontSize: '13px',
-            fontWeight: 600,
-            cursor: 'pointer'
-          }}
-        >
-          {copied ? 'Copied!' : 'Share Room'}
-        </button>
-
-        {isLoggedIn && onLogout && (
+        {onDownloadZip && (
           <button
-            onClick={onLogout}
+            onClick={onDownloadZip}
+            title="Download workspace as ZIP"
+            className="cs-btn-secondary"
             style={{
-              backgroundColor: 'transparent',
-              color: '#e06c75',
-              border: '1px solid #e06c75',
-              borderRadius: '6px',
-              padding: '6px 12px',
-              fontSize: '13px',
-              fontWeight: 600,
-              cursor: 'pointer'
+              padding: '5px 11px',
+              fontSize: '12px'
             }}
           >
-            Logout
+            Export ZIP
+          </button>
+        )}
+
+        {showShare && (
+          <button
+            onClick={handleShare}
+            className="cs-btn-primary"
+            style={{
+              padding: '5px 12px',
+              fontSize: '12px'
+            }}
+          >
+            {copied ? 'Copied' : 'Share'}
+          </button>
+        )}
+
+        {user && !showShare && (
+          <div style={{
+            display: 'flex',
+            alignItems: 'center',
+            gap: '8px',
+            padding: '3px 10px 3px 4px',
+            backgroundColor: '#141417',
+            border: '1px solid #222226',
+            borderRadius: '999px'
+          }}>
+            {user.picture ? (
+              <img
+                src={user.picture}
+                alt={user.name}
+                referrerPolicy="no-referrer"
+                style={{ width: '22px', height: '22px', borderRadius: '50%', objectFit: 'cover' }}
+              />
+            ) : (
+              <div style={{
+                width: '22px',
+                height: '22px',
+                borderRadius: '50%',
+                backgroundColor: '#27272a',
+                color: '#fafafa',
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+                fontSize: '10px',
+                fontWeight: 600,
+                textTransform: 'uppercase'
+              }}>
+                {user.name.substring(0, 2)}
+              </div>
+            )}
+            <span style={{ fontSize: '12px', fontWeight: 500, color: '#e4e4e7' }}>
+              {user.name}
+            </span>
+          </div>
+        )}
+
+        {onLogout && (
+          <button
+            onClick={onLogout}
+            className="cs-btn-ghost"
+            style={{
+              padding: '5px 10px',
+              fontSize: '12px'
+            }}
+          >
+            Sign out
           </button>
         )}
       </div>

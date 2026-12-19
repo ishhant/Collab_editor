@@ -8,11 +8,13 @@ const mongoose_1 = __importDefault(require("mongoose"));
 const fileSchema = new mongoose_1.default.Schema({
     id: { type: String, required: true },
     name: { type: String, required: true },
-    language: { type: String, required: true },
+    type: { type: String, enum: ['file', 'folder'], default: 'file' },
+    language: { type: String, default: 'javascript' },
     content: { type: String, default: '' }
 });
 const roomSchema = new mongoose_1.default.Schema({
     roomId: { type: String, required: true, unique: true },
+    name: { type: String, default: 'Untitled Workspace' },
     createdBy: { type: mongoose_1.default.Schema.Types.ObjectId, ref: 'User' },
     files: [fileSchema]
 }, { timestamps: true });

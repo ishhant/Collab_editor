@@ -7,10 +7,10 @@ import { css } from '@codemirror/lang-css';
 import { json } from '@codemirror/lang-json';
 import { oneDark } from '@codemirror/theme-one-dark';
 
-export type LanguageOption = 'javascript' | 'python' | 'html' | 'css' | 'json';
+export type LanguageOption = 'javascript' | 'python' | 'html' | 'css' | 'json' | 'text';
 
 interface EditorProps {
-  language: LanguageOption;
+  language: string;
   code: string;
   onCodeChange: (newCode: string) => void;
 }
@@ -20,19 +20,20 @@ export const Editor: React.FC<EditorProps> = ({
   code,
   onCodeChange
 }) => {
-  const getLanguageExtension = (lang: LanguageOption) => {
+  const getLanguageExtensions = (lang: string) => {
     switch (lang) {
       case 'python':
-        return python();
+        return [python()];
       case 'html':
-        return html();
+        return [html()];
       case 'css':
-        return css();
+        return [css()];
       case 'json':
-        return json();
+        return [json()];
       case 'javascript':
+        return [javascript({ jsx: true })];
       default:
-        return javascript({ jsx: true });
+        return [];
     }
   };
 
@@ -41,10 +42,8 @@ export const Editor: React.FC<EditorProps> = ({
       display: 'flex',
       flexDirection: 'column',
       flex: 1,
-      border: '1px solid #333',
-      borderRadius: '8px',
       overflow: 'hidden',
-      backgroundColor: '#282c34'
+      backgroundColor: '#09090b'
     }}>
       <div style={{ flex: 1, overflow: 'hidden' }}>
         <CodeMirror
@@ -52,7 +51,7 @@ export const Editor: React.FC<EditorProps> = ({
           height="100%"
           style={{ height: '100%' }}
           theme={oneDark}
-          extensions={[getLanguageExtension(language)]}
+          extensions={getLanguageExtensions(language)}
           onChange={(val) => onCodeChange(val)}
         />
       </div>
