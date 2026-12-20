@@ -12,6 +12,8 @@ const roomSchema = new mongoose.Schema({
   roomId: { type: String, required: true, unique: true },
   name: { type: String, default: 'Untitled Workspace' },
   createdBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User' },
+  githubRepo: { type: String, default: '' },
+  githubBranch: { type: String, default: '' },
   files: [fileSchema]
 }, { timestamps: true });
 

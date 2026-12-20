@@ -1,5 +1,5 @@
 import React from 'react';
-import CodeMirror from '@uiw/react-codemirror';
+import CodeMirror, { EditorView } from '@uiw/react-codemirror';
 import { javascript } from '@codemirror/lang-javascript';
 import { python } from '@codemirror/lang-python';
 import { html } from '@codemirror/lang-html';
@@ -7,34 +7,57 @@ import { css } from '@codemirror/lang-css';
 import { json } from '@codemirror/lang-json';
 import { oneDark } from '@codemirror/theme-one-dark';
 
-export type LanguageOption = 'javascript' | 'python' | 'html' | 'css' | 'json' | 'text';
-
 interface EditorProps {
   language: string;
   code: string;
+  fontSize?: number;
+  wordWrap?: boolean;
+  lineNumbers?: boolean;
   onCodeChange: (newCode: string) => void;
+  onCursorChange?: (pos: { line: number; col: number }) => void;
 }
 
 export const Editor: React.FC<EditorProps> = ({
   language,
   code,
-  onCodeChange
+  fontSize = 14,
+  wordWrap = false,
+  lineNumbers = true,
+  onCodeChange,
+  onCursorChange
 }) => {
-  const getLanguageExtensions = (lang: string) => {
-    switch (lang) {
+  const getExtensions = () => {
+    const exts = [];
+    switch (language) {
       case 'python':
-        return [python()];
+        exts.push(python());
+        break;
       case 'html':
-        return [html()];
+        exts.push(html());
+        break;
       case 'css':
-        return [css()];
+        exts.push(css());
+        break;
       case 'json':
-        return [json()];
+        exts.push(json());
+        break;
       case 'javascript':
-        return [javascript({ jsx: true })];
+      case 'javascriptreact':
+        exts.push(javascript({ jsx: true }));
+        break;
+      case 'typescript':
+      case 'typescriptreact':
+        exts.push(javascript({ jsx: language === 'typescriptreact', typescript: true }));
+        break;
       default:
-        return [];
+        break;
     }
+
+    if (wordWrap) {
+      exts.push(EditorView.lineWrapping);
+    }
+
+    return exts;
   };
 
   return (
@@ -43,16 +66,24 @@ export const Editor: React.FC<EditorProps> = ({
       flexDirection: 'column',
       flex: 1,
       overflow: 'hidden',
-      backgroundColor: '#09090b'
+      backgroundColor: 'var(--bg)'
     }}>
       <div style={{ flex: 1, overflow: 'hidden' }}>
         <CodeMirror
           value={code}
           height="100%"
-          style={{ height: '100%' }}
+          style={{ height: '100%', fontSize: `${fontSize}px` }}
           theme={oneDark}
-          extensions={getLanguageExtensions(language)}
+          basicSetup={{ lineNumbers }}
+          extensions={getExtensions()}
           onChange={(val) => onCodeChange(val)}
+          onUpdate={(vu) => {
+            if (vu.selectionSet || vu.docChanged) {
+              const pos = vu.state.selection.main.head;
+              const line = vu.state.doc.lineAt(pos);
+              onCursorChange?.({ line: line.number, col: pos - line.from + 1 });
+            }
+          }}
         />
       </div>
     </div>

@@ -16,6 +16,8 @@ const roomSchema = new mongoose_1.default.Schema({
     roomId: { type: String, required: true, unique: true },
     name: { type: String, default: 'Untitled Workspace' },
     createdBy: { type: mongoose_1.default.Schema.Types.ObjectId, ref: 'User' },
+    githubRepo: { type: String, default: '' },
+    githubBranch: { type: String, default: '' },
     files: [fileSchema]
 }, { timestamps: true });
 exports.RoomModel = mongoose_1.default.model('Room', roomSchema);

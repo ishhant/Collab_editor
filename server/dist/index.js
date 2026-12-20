@@ -19,8 +19,53 @@ app.use((0, cors_1.default)());
 app.use(express_1.default.json());
 const MONGODB_URI = process.env.MONGODB_URI || '';
 const GOOGLE_CLIENT_ID = process.env.GOOGLE_CLIENT_ID || '';
+const GITHUB_CLIENT_ID = process.env.GITHUB_CLIENT_ID || '';
+const GITHUB_CLIENT_SECRET = process.env.GITHUB_CLIENT_SECRET || '';
 const JWT_SECRET = process.env.JWT_SECRET || 'cosync-dev-secret-change-in-production';
 const googleClient = new google_auth_library_1.OAuth2Client(GOOGLE_CLIENT_ID);
+const IGNORED_PATH_PREFIXES = [
+    'node_modules/', '.git/', 'dist/', 'build/', '.next/', 'out/',
+    'coverage/', '.venv/', 'venv/', '__pycache__/', '.vscode/', '.idea/'
+];
+const IGNORED_EXACT_NAMES = new Set([
+    'node_modules', '.git', 'dist', 'build', '.next', 'out',
+    'coverage', '.venv', 'venv', '__pycache__', '.vscode', '.idea',
+    'package-lock.json', 'yarn.lock', 'pnpm-lock.yaml'
+]);
+const BINARY_EXTENSIONS = new Set([
+    'png', 'jpg', 'jpeg', 'gif', 'webp', 'ico', 'svg', 'bmp', 'pdf',
+    'zip', 'tar', 'gz', 'rar', '7z', 'exe', 'dll', 'so', 'dylib',
+    'woff', 'woff2', 'ttf', 'eot', 'otf', 'mp4', 'mp3', 'wav', 'avi', 'mov'
+]);
+const MAX_IMPORT_BYTES = 10 * 1024 * 1024;
+const MAX_SINGLE_FILE_BYTES = 1024 * 1024;
+const shouldSkipGitHubPath = (itemPath, size) => {
+    const parts = itemPath.split('/');
+    if (parts.some((p) => IGNORED_EXACT_NAMES.has(p)))
+        return true;
+    if (IGNORED_PATH_PREFIXES.some((prefix) => itemPath.startsWith(prefix)))
+        return true;
+    const ext = itemPath.split('.').pop()?.toLowerCase() || '';
+    if (BINARY_EXTENSIONS.has(ext))
+        return true;
+    if (typeof size === 'number' && size > MAX_SINGLE_FILE_BYTES)
+        return true;
+    return false;
+};
+const githubFetch = async (url, token, options = {}) => {
+    const headers = {
+        Authorization: `Bearer ${token}`,
+        Accept: 'application/vnd.github+json',
+        'User-Agent': 'CoSync-App',
+        ...(options.headers || {})
+    };
+    const res = await fetch(url, { ...options, headers });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+        throw new Error(data.message || `GitHub API error (${res.status})`);
+    }
+    return data;
+};
 mongoose_1.default.connect(MONGODB_URI)
     .then(() => console.log('Connected to MongoDB Successfully!'))
     .catch(err => console.error('MongoDB Connection Error:', err));
@@ -30,14 +75,27 @@ const detectLanguage = (fileName) => {
         case 'py': return 'python';
         case 'html':
         case 'htm': return 'html';
-        case 'css': return 'css';
+        case 'css':
+        case 'scss': return 'css';
         case 'json': return 'json';
+        case 'jsx': return 'javascriptreact';
+        case 'tsx': return 'typescriptreact';
+        case 'ts': return 'typescript';
+        case 'md': return 'markdown';
         case 'js':
-        case 'jsx':
-        case 'ts':
-        case 'tsx': return 'javascript';
+        case 'mjs':
+        case 'cjs': return 'javascript';
         default: return 'text';
     }
+};
+const getRoomLanguages = (files) => {
+    const seen = new Set();
+    for (const f of files) {
+        if (f.type !== 'folder' && f.language && f.language !== 'text') {
+            seen.add(f.language);
+        }
+    }
+    return Array.from(seen).slice(0, 5);
 };
 const requireAuth = (req, res, next) => {
     const authHeader = req.headers.authorization;
@@ -127,12 +185,15 @@ app.get('/api/rooms', requireAuth, async (req, res) => {
     try {
         const userRooms = await Room_1.RoomModel.find({ createdBy: req.user.userId })
             .sort({ updatedAt: -1 })
-            .select('roomId name files createdAt updatedAt');
+            .select('roomId name githubRepo githubBranch files createdAt updatedAt');
         res.json({
             rooms: userRooms.map((room) => ({
                 roomId: room.roomId,
                 name: room.name || 'Untitled Workspace',
+                githubRepo: room.githubRepo || '',
+                githubBranch: room.githubBranch || '',
                 fileCount: room.files.filter((f) => f.type !== 'folder').length,
+                languages: getRoomLanguages(room.files),
                 updatedAt: room.updatedAt
             }))
         });
@@ -140,6 +201,332 @@ app.get('/api/rooms', requireAuth, async (req, res) => {
     catch (error) {
         console.error('Error listing rooms:', error);
         res.status(500).json({ error: 'Failed to fetch workspaces' });
+    }
+});
+app.get('/api/github/status', requireAuth, async (req, res) => {
+    try {
+        const user = await User_1.UserModel.findById(req.user.userId).select('githubUsername githubAccessToken');
+        res.json({
+            connected: Boolean(user?.githubAccessToken),
+            githubUsername: user?.githubUsername || ''
+        });
+    }
+    catch (error) {
+        console.error('GitHub status error:', error);
+        res.status(500).json({ error: 'Failed to check GitHub status' });
+    }
+});
+app.post('/api/github/connect', requireAuth, async (req, res) => {
+    try {
+        const { code } = req.body;
+        if (!code) {
+            res.status(400).json({ error: 'Missing GitHub authorization code' });
+            return;
+        }
+        if (!GITHUB_CLIENT_ID || !GITHUB_CLIENT_SECRET) {
+            res.status(500).json({ error: 'GitHub OAuth is not configured on the server' });
+            return;
+        }
+        const tokenRes = await fetch('https://github.com/login/oauth/access_token', {
+            method: 'POST',
+            headers: {
+                'Content-Type': 'application/json',
+                Accept: 'application/json'
+            },
+            body: JSON.stringify({
+                client_id: GITHUB_CLIENT_ID,
+                client_secret: GITHUB_CLIENT_SECRET,
+                code
+            })
+        });
+        const tokenData = await tokenRes.json();
+        if (!tokenData.access_token) {
+            res.status(400).json({ error: tokenData.error_description || 'Failed to exchange GitHub code' });
+            return;
+        }
+        const ghUser = await githubFetch('https://api.github.com/user', tokenData.access_token);
+        await User_1.UserModel.findByIdAndUpdate(req.user.userId, {
+            $set: {
+                githubAccessToken: tokenData.access_token,
+                githubUsername: ghUser.login || ''
+            }
+        });
+        res.json({
+            connected: true,
+            githubUsername: ghUser.login || ''
+        });
+    }
+    catch (error) {
+        console.error('GitHub connect error:', error);
+        res.status(500).json({ error: error instanceof Error ? error.message : 'Failed to connect GitHub' });
+    }
+});
+app.post('/api/github/disconnect', requireAuth, async (req, res) => {
+    try {
+        await User_1.UserModel.findByIdAndUpdate(req.user.userId, {
+            $set: { githubAccessToken: '', githubUsername: '' }
+        });
+        res.json({ connected: false });
+    }
+    catch (error) {
+        console.error('GitHub disconnect error:', error);
+        res.status(500).json({ error: 'Failed to disconnect GitHub' });
+    }
+});
+app.get('/api/github/repos', requireAuth, async (req, res) => {
+    try {
+        const user = await User_1.UserModel.findById(req.user.userId).select('githubAccessToken');
+        if (!user?.githubAccessToken) {
+            res.status(400).json({ error: 'GitHub account is not connected' });
+            return;
+        }
+        const repos = await githubFetch('https://api.github.com/user/repos?sort=updated&per_page=50&affiliation=owner,collaborator', user.githubAccessToken);
+        res.json({
+            repos: (Array.isArray(repos) ? repos : []).map((r) => ({
+                id: r.id,
+                fullName: r.full_name,
+                name: r.name,
+                defaultBranch: r.default_branch || 'main',
+                private: Boolean(r.private)
+            }))
+        });
+    }
+    catch (error) {
+        console.error('GitHub repos error:', error);
+        res.status(500).json({ error: error instanceof Error ? error.message : 'Failed to fetch repositories' });
+    }
+});
+app.post('/api/github/preview-import', requireAuth, async (req, res) => {
+    try {
+        const repoFullName = typeof req.body?.repoFullName === 'string' ? req.body.repoFullName.trim() : '';
+        const branch = typeof req.body?.branch === 'string' && req.body.branch.trim() ? req.body.branch.trim() : 'main';
+        if (!repoFullName) {
+            res.status(400).json({ error: 'Repository is required' });
+            return;
+        }
+        const user = await User_1.UserModel.findById(req.user.userId).select('githubAccessToken');
+        if (!user?.githubAccessToken) {
+            res.status(400).json({ error: 'GitHub account is not connected' });
+            return;
+        }
+        const treeData = await githubFetch(`https://api.github.com/repos/${repoFullName}/git/trees/${encodeURIComponent(branch)}?recursive=1`, user.githubAccessToken);
+        const allItems = treeData.tree || [];
+        let fileCount = 0;
+        let totalBytes = 0;
+        let skippedCount = 0;
+        for (const item of allItems) {
+            if (item.type === 'blob') {
+                if (shouldSkipGitHubPath(item.path, item.size)) {
+                    skippedCount += 1;
+                }
+                else {
+                    fileCount += 1;
+                    totalBytes += item.size || 0;
+                }
+            }
+        }
+        res.json({
+            fileCount,
+            totalBytes,
+            skippedCount,
+            maxBytes: MAX_IMPORT_BYTES,
+            exceedsLimit: totalBytes > MAX_IMPORT_BYTES
+        });
+    }
+    catch (error) {
+        console.error('GitHub preview error:', error);
+        res.status(500).json({ error: error instanceof Error ? error.message : 'Failed to preview repository' });
+    }
+});
+app.post('/api/rooms/import-github', requireAuth, async (req, res) => {
+    try {
+        const existingCount = await Room_1.RoomModel.countDocuments({ createdBy: req.user.userId });
+        if (existingCount >= 2) {
+            res.status(403).json({ error: 'Workspace limit reached. Maximum 2 workspaces allowed per account.' });
+            return;
+        }
+        const repoFullName = typeof req.body?.repoFullName === 'string' ? req.body.repoFullName.trim() : '';
+        const branch = typeof req.body?.branch === 'string' && req.body.branch.trim() ? req.body.branch.trim() : 'main';
+        const rawName = typeof req.body?.workspaceName === 'string' ? req.body.workspaceName.trim() : '';
+        if (!repoFullName) {
+            res.status(400).json({ error: 'Repository is required' });
+            return;
+        }
+        const user = await User_1.UserModel.findById(req.user.userId).select('githubAccessToken');
+        if (!user?.githubAccessToken) {
+            res.status(400).json({ error: 'GitHub account is not connected' });
+            return;
+        }
+        const treeData = await githubFetch(`https://api.github.com/repos/${repoFullName}/git/trees/${encodeURIComponent(branch)}?recursive=1`, user.githubAccessToken);
+        const allItems = treeData.tree || [];
+        const keptFolders = [];
+        const keptBlobs = [];
+        let skippedCount = 0;
+        let totalBytes = 0;
+        for (const item of allItems) {
+            if (item.type === 'tree') {
+                const parts = item.path.split('/');
+                if (!parts.some((p) => IGNORED_EXACT_NAMES.has(p))) {
+                    keptFolders.push({ path: item.path });
+                }
+            }
+            else if (item.type === 'blob') {
+                if (shouldSkipGitHubPath(item.path, item.size)) {
+                    skippedCount += 1;
+                }
+                else {
+                    const itemSize = item.size || 0;
+                    totalBytes += itemSize;
+                    keptBlobs.push({ path: item.path, sha: item.sha, size: itemSize });
+                }
+            }
+        }
+        if (totalBytes > MAX_IMPORT_BYTES) {
+            res.status(413).json({ error: 'Repository import exceeds the 10 MB limit.' });
+            return;
+        }
+        const importedFiles = [];
+        for (const folder of keptFolders) {
+            const hasChildFile = keptBlobs.some((b) => b.path.startsWith(`${folder.path}/`));
+            if (hasChildFile) {
+                importedFiles.push({
+                    id: crypto_1.default.randomUUID(),
+                    name: folder.path,
+                    type: 'folder',
+                    language: 'text',
+                    content: ''
+                });
+            }
+        }
+        const batchSize = 10;
+        for (let i = 0; i < keptBlobs.length; i += batchSize) {
+            const batch = keptBlobs.slice(i, i + batchSize);
+            const results = await Promise.all(batch.map(async (blob) => {
+                const blobData = await githubFetch(`https://api.github.com/repos/${repoFullName}/git/blobs/${blob.sha}`, user.githubAccessToken);
+                const content = blobData.encoding === 'base64'
+                    ? Buffer.from(blobData.content || '', 'base64').toString('utf8')
+                    : (blobData.content || '');
+                return {
+                    id: crypto_1.default.randomUUID(),
+                    name: blob.path,
+                    type: 'file',
+                    language: detectLanguage(blob.path),
+                    content
+                };
+            }));
+            importedFiles.push(...results);
+        }
+        const workspaceName = rawName ? rawName.slice(0, 40) : (repoFullName.split('/')[1] || repoFullName).slice(0, 40);
+        const roomId = crypto_1.default.randomUUID();
+        const room = await Room_1.RoomModel.create({
+            roomId,
+            name: workspaceName,
+            createdBy: req.user.userId,
+            githubRepo: repoFullName,
+            githubBranch: branch,
+            files: importedFiles
+        });
+        res.status(201).json({
+            room: {
+                roomId: room.roomId,
+                name: room.name,
+                githubRepo: room.githubRepo,
+                githubBranch: room.githubBranch,
+                fileCount: keptBlobs.length,
+                languages: getRoomLanguages(room.files),
+                updatedAt: room.updatedAt
+            },
+            totalBytes,
+            skippedCount
+        });
+    }
+    catch (error) {
+        console.error('GitHub import error:', error);
+        res.status(500).json({ error: error instanceof Error ? error.message : 'Failed to import repository' });
+    }
+});
+app.post('/api/room/:roomId/push-github', requireAuth, async (req, res) => {
+    try {
+        const roomId = Array.isArray(req.params.roomId) ? req.params.roomId[0] : req.params.roomId;
+        const commitMessage = typeof req.body?.commitMessage === 'string' && req.body.commitMessage.trim()
+            ? req.body.commitMessage.trim()
+            : 'Update from CoSync';
+        const room = await Room_1.RoomModel.findOne({ roomId });
+        if (!room) {
+            res.status(404).json({ error: 'Workspace not found' });
+            return;
+        }
+        if (!room.githubRepo) {
+            res.status(400).json({ error: 'This workspace is not linked to a GitHub repository' });
+            return;
+        }
+        const user = await User_1.UserModel.findById(req.user.userId).select('githubAccessToken');
+        if (!user?.githubAccessToken) {
+            res.status(400).json({ error: 'Connect your GitHub account from the Dashboard first' });
+            return;
+        }
+        const repo = room.githubRepo;
+        const branch = room.githubBranch || 'main';
+        const token = user.githubAccessToken;
+        const refData = await githubFetch(`https://api.github.com/repos/${repo}/git/ref/heads/${encodeURIComponent(branch)}`, token);
+        const latestCommitSha = refData.object.sha;
+        const commitData = await githubFetch(`https://api.github.com/repos/${repo}/git/commits/${latestCommitSha}`, token);
+        const baseTreeSha = commitData.tree.sha;
+        const editableFiles = room.files.filter((f) => f.type !== 'folder');
+        if (editableFiles.length === 0) {
+            res.status(400).json({ error: 'No files to push' });
+            return;
+        }
+        const treeEntries = [];
+        const batchSize = 10;
+        for (let i = 0; i < editableFiles.length; i += batchSize) {
+            const batch = editableFiles.slice(i, i + batchSize);
+            const blobs = await Promise.all(batch.map(async (file) => {
+                const blob = await githubFetch(`https://api.github.com/repos/${repo}/git/blobs`, token, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ content: file.content || '', encoding: 'utf-8' })
+                });
+                return {
+                    path: file.name,
+                    mode: '100644',
+                    type: 'blob',
+                    sha: blob.sha
+                };
+            }));
+            treeEntries.push(...blobs);
+        }
+        const newTree = await githubFetch(`https://api.github.com/repos/${repo}/git/trees`, token, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                base_tree: baseTreeSha,
+                tree: treeEntries
+            })
+        });
+        const newCommit = await githubFetch(`https://api.github.com/repos/${repo}/git/commits`, token, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                message: commitMessage,
+                tree: newTree.sha,
+                parents: [latestCommitSha]
+            })
+        });
+        await githubFetch(`https://api.github.com/repos/${repo}/git/refs/heads/${encodeURIComponent(branch)}`, token, {
+            method: 'PATCH',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ sha: newCommit.sha })
+        });
+        res.json({
+            success: true,
+            commitSha: newCommit.sha,
+            commitUrl: `https://github.com/${repo}/commit/${newCommit.sha}`
+        });
+    }
+    catch (error) {
+        console.error('GitHub push error:', error);
+        res.status(500).json({ error: error instanceof Error ? error.message : 'Failed to push to GitHub' });
     }
 });
 app.post('/api/rooms', requireAuth, async (req, res) => {
@@ -164,7 +551,10 @@ app.post('/api/rooms', requireAuth, async (req, res) => {
             room: {
                 roomId: room.roomId,
                 name: room.name,
+                githubRepo: room.githubRepo || '',
+                githubBranch: room.githubBranch || '',
                 fileCount: 0,
+                languages: [],
                 updatedAt: room.updatedAt
             }
         });
@@ -191,7 +581,10 @@ app.patch('/api/rooms/:roomId', requireAuth, async (req, res) => {
             room: {
                 roomId: updated.roomId,
                 name: updated.name,
+                githubRepo: updated.githubRepo || '',
+                githubBranch: updated.githubBranch || '',
                 fileCount: updated.files.filter((f) => f.type !== 'folder').length,
+                languages: getRoomLanguages(updated.files),
                 updatedAt: updated.updatedAt
             }
         });
@@ -262,12 +655,13 @@ app.post('/api/room/:roomId/files', requireAuth, async (req, res) => {
             res.status(409).json({ error: `${itemType === 'folder' ? 'Folder' : 'File'} already exists` });
             return;
         }
+        const initialContent = itemType === 'folder' || typeof req.body?.content !== 'string' ? '' : req.body.content;
         const newItem = {
             id: crypto_1.default.randomUUID(),
             name: rawName,
             type: itemType,
             language: itemType === 'folder' ? 'text' : detectLanguage(rawName),
-            content: ''
+            content: initialContent
         };
         room.files.push(newItem);
         await room.save();
@@ -481,6 +875,16 @@ wss.on('connection', (ws) => {
                 }
                 catch (error) {
                     console.error("Failed to save to database:", error);
+                }
+            }
+        }
+        else if (data.type === 'active_file') {
+            const roomClients = rooms.get(currentRoom);
+            if (roomClients) {
+                const sender = roomClients.get(ws);
+                if (sender) {
+                    sender.activeFile = typeof data.fileName === 'string' ? data.fileName : '';
+                    broadcastRoomUsers(currentRoom);
                 }
             }
         }
