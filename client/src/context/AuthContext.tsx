@@ -6,6 +6,9 @@ export interface AuthUser {
   name: string;
   email: string;
   picture: string;
+  referralCode?: string;
+  referralBonusWorkspaces?: number;
+  hasCompletedTour?: boolean;
 }
 
 interface AuthContextType {
@@ -13,6 +16,7 @@ interface AuthContextType {
   token: string | null;
   isAuthLoading: boolean;
   loginWithGoogle: (credential: string) => Promise<void>;
+  markTourCompleted: () => Promise<void>;
   logout: () => void;
 }
 
@@ -25,6 +29,14 @@ export const AuthProvider = ({ children }: { children: ReactNode }) => {
   const [user, setUser] = useState<AuthUser | null>(null);
   const [token, setToken] = useState<string | null>(null);
   const [isAuthLoading, setIsAuthLoading] = useState<boolean>(true);
+
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    const ref = params.get('ref');
+    if (ref && ref.trim()) {
+      localStorage.setItem('pendingReferralCode', ref.trim().toLowerCase());
+    }
+  }, []);
 
   useEffect(() => {
     const savedToken = localStorage.getItem('authToken');
@@ -49,7 +61,6 @@ export const AuthProvider = ({ children }: { children: ReactNode }) => {
           const data = await res.json();
           setUser(data.user);
           localStorage.setItem('authUser', JSON.stringify(data.user));
-          localStorage.setItem('userName', data.user.name);
         })
         .catch(() => {
           localStorage.removeItem('authToken');
@@ -64,10 +75,11 @@ export const AuthProvider = ({ children }: { children: ReactNode }) => {
   }, []);
 
   const loginWithGoogle = async (credential: string) => {
+    const referralCode = localStorage.getItem('pendingReferralCode') || '';
     const res = await fetch(`${API_URL}/api/auth/google`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ credential })
+      body: JSON.stringify({ credential, referralCode })
     });
 
     const data = await res.json();
@@ -75,23 +87,40 @@ export const AuthProvider = ({ children }: { children: ReactNode }) => {
       throw new Error(data.error || 'Google login failed');
     }
 
+    localStorage.removeItem('pendingReferralCode');
     localStorage.setItem('authToken', data.token);
     localStorage.setItem('authUser', JSON.stringify(data.user));
-    localStorage.setItem('userName', data.user.name);
     setToken(data.token);
     setUser(data.user);
+  };
+
+  const markTourCompleted = async () => {
+    localStorage.setItem('cosync_dashboard_tour_done', 'true');
+    setUser(prev => {
+      if (!prev) return prev;
+      const updated = { ...prev, hasCompletedTour: true };
+      localStorage.setItem('authUser', JSON.stringify(updated));
+      return updated;
+    });
+    if (!token) return;
+    try {
+      await fetch(`${API_URL}/api/auth/tour-complete`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}` }
+      });
+    } catch {
+    }
   };
 
   const logout = () => {
     localStorage.removeItem('authToken');
     localStorage.removeItem('authUser');
-    localStorage.removeItem('userName');
     setToken(null);
     setUser(null);
   };
 
   return (
-    <AuthContext.Provider value={{ user, token, isAuthLoading, loginWithGoogle, logout }}>
+    <AuthContext.Provider value={{ user, token, isAuthLoading, loginWithGoogle, markTourCompleted, logout }}>
       {children}
     </AuthContext.Provider>
   );

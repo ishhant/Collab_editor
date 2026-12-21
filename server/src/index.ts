@@ -24,7 +24,7 @@ interface AuthenticatedRequest extends Request {
 
 const app = express();
 app.use(cors());
-app.use(express.json());
+app.use(express.json({ limit: '12mb' }));
 
 const MONGODB_URI = process.env.MONGODB_URI || '';
 const GOOGLE_CLIENT_ID = process.env.GOOGLE_CLIENT_ID || '';
@@ -33,6 +33,57 @@ const GITHUB_CLIENT_SECRET = process.env.GITHUB_CLIENT_SECRET || '';
 const JWT_SECRET = process.env.JWT_SECRET || 'cosync-dev-secret-change-in-production';
 
 const googleClient = new OAuth2Client(GOOGLE_CLIENT_ID);
+
+const MAX_IMPORT_BYTES = 10 * 1024 * 1024;
+const MAX_SINGLE_FILE_BYTES = 1024 * 1024;
+const BASE_WORKSPACES_LIMIT = 2;
+const MAX_REFERRAL_BONUS = 3;
+const WORKSPACE_NAME_REGEX = /^[a-zA-Z0-9][a-zA-Z0-9-_ ]{0,39}$/;
+
+const SAMPLE_WORKSPACE_FILES = [
+  {
+    name: 'README.md',
+    type: 'file' as const,
+    language: 'markdown',
+    content: '# Try Editing with a Friend\n\nWelcome to your live collaborative playground!\n\n1. Click Share (top right) and copy the invite link for a friend.\n2. Open app.js and click Run to see live JavaScript console output.\n3. Join Voice chat, hold Space (or Alt+Space) to speak, and test Follow Speaker!\n'
+  },
+  {
+    name: 'app.js',
+    type: 'file' as const,
+    language: 'javascript',
+    content: 'function greetCollaborator(name) {\n  return `Hello ${name}, edits sync live across every screen!`;\n}\n\nconsole.log(greetCollaborator("Team"));\nconsole.log("Click Run anytime to test changes!");\n'
+  },
+  {
+    name: 'index.html',
+    type: 'file' as const,
+    language: 'html',
+    content: '<div class="welcome-card">\n  <h1>CoSync Live Playground</h1>\n  <p>Edit this HTML or styles.css and click Run to preview live.</p>\n</div>\n'
+  },
+  {
+    name: 'styles.css',
+    type: 'file' as const,
+    language: 'css',
+    content: 'body {\n  font-family: system-ui, sans-serif;\n  background: #0b0d10;\n  color: #e7ebf2;\n  padding: 24px;\n}\n\n.welcome-card {\n  border: 1px solid #6366f1;\n  border-radius: 10px;\n  padding: 20px;\n}\n'
+  }
+];
+
+const ensureUserReferralAndLimit = async (userId: string) => {
+  const user = await UserModel.findById(userId);
+  if (!user) {
+    return { limit: BASE_WORKSPACES_LIMIT, bonus: 0, referralCode: '', hasCompletedTour: false };
+  }
+  if (!user.referralCode) {
+    user.referralCode = crypto.randomBytes(4).toString('hex');
+    await user.save();
+  }
+  const bonus = Math.min(MAX_REFERRAL_BONUS, user.referralBonusWorkspaces || 0);
+  return {
+    limit: BASE_WORKSPACES_LIMIT + bonus,
+    bonus,
+    referralCode: user.referralCode,
+    hasCompletedTour: Boolean(user.hasCompletedTour)
+  };
+};
 
 const IGNORED_PATH_PREFIXES = [
   'node_modules/', '.git/', 'dist/', 'build/', '.next/', 'out/',
@@ -51,9 +102,6 @@ const BINARY_EXTENSIONS = new Set([
   'woff', 'woff2', 'ttf', 'eot', 'otf', 'mp4', 'mp3', 'wav', 'avi', 'mov'
 ]);
 
-const MAX_IMPORT_BYTES = 10 * 1024 * 1024;
-const MAX_SINGLE_FILE_BYTES = 1024 * 1024;
-
 const shouldSkipGitHubPath = (itemPath: string, size?: number) => {
   const parts = itemPath.split('/');
   if (parts.some((p) => IGNORED_EXACT_NAMES.has(p))) return true;
@@ -63,6 +111,14 @@ const shouldSkipGitHubPath = (itemPath: string, size?: number) => {
   if (typeof size === 'number' && size > MAX_SINGLE_FILE_BYTES) return true;
   return false;
 };
+
+class GithubApiError extends Error {
+  status: number;
+  constructor(message: string, status: number) {
+    super(message);
+    this.status = status;
+  }
+}
 
 const githubFetch = async (url: string, token: string, options: RequestInit = {}) => {
   const headers: Record<string, string> = {
@@ -74,9 +130,51 @@ const githubFetch = async (url: string, token: string, options: RequestInit = {}
   const res = await fetch(url, { ...options, headers });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
-    throw new Error(data.message || `GitHub API error (${res.status})`);
+    throw new GithubApiError(data.message || `GitHub API error (${res.status})`, res.status);
   }
   return data;
+};
+
+const computeGitBlobSha = (content: string) => {
+  const buf = Buffer.from(content, 'utf8');
+  const header = Buffer.from(`blob ${buf.length}\0`, 'utf8');
+  return crypto.createHash('sha1').update(Buffer.concat([header, buf])).digest('hex');
+};
+
+const computeSimpleLineDiff = (oldText: string, newText: string) => {
+  const oldLines = oldText.split('\n');
+  const newLines = newText.split('\n');
+  const oldSet = new Map<string, number>();
+  for (const line of oldLines) {
+    oldSet.set(line, (oldSet.get(line) || 0) + 1);
+  }
+  let additions = 0;
+  let deletions = 0;
+  const newSet = new Map<string, number>();
+  for (const line of newLines) {
+    newSet.set(line, (newSet.get(line) || 0) + 1);
+    const count = oldSet.get(line) || 0;
+    if (count > 0) {
+      oldSet.set(line, count - 1);
+    } else {
+      additions += 1;
+    }
+  }
+  for (const [, remaining] of oldSet) {
+    deletions += remaining;
+  }
+
+  const preview: string[] = [];
+  const maxLines = Math.max(oldLines.length, newLines.length);
+  for (let i = 0; i < maxLines && preview.length < 18; i++) {
+    const o = oldLines[i];
+    const n = newLines[i];
+    if (o !== n) {
+      if (o !== undefined) preview.push(`- ${o}`);
+      if (n !== undefined) preview.push(`+ ${n}`);
+    }
+  }
+  return { additions, deletions, preview };
 };
 
 mongoose.connect(MONGODB_URI)
@@ -113,6 +211,64 @@ const getRoomLanguages = (files: Array<{ type?: string; language?: string }>) =>
   return Array.from(seen).slice(0, 5);
 };
 
+const getRoomTotalBytes = (files: Array<{ type?: string; content?: string }>) => {
+  let total = 0;
+  for (const f of files) {
+    if (f.type !== 'folder') {
+      total += Buffer.byteLength(f.content || '', 'utf8');
+    }
+  }
+  return total;
+};
+
+const getUserRoomAccess = (
+  room: {
+    createdBy?: mongoose.Types.ObjectId | null;
+    shareVisibility?: string;
+    shareRole?: string;
+    invitedEmails?: string[];
+  },
+  user: JwtPayload
+) => {
+  const isOwner = room.createdBy?.toString() === user.userId;
+  if (isOwner) {
+    return { allowed: true, isOwner: true, role: 'editor' as const };
+  }
+  if (room.shareVisibility === 'invited') {
+    const allowedEmails = (room.invitedEmails || []).map((e) => e.toLowerCase());
+    if (!allowedEmails.includes(user.email.toLowerCase())) {
+      return { allowed: false, isOwner: false, role: 'viewer' as const };
+    }
+  }
+  const role = room.shareRole === 'viewer' ? ('viewer' as const) : ('editor' as const);
+  return { allowed: true, isOwner: false, role };
+};
+
+const formatRoomSummary = (room: {
+  roomId: string;
+  name?: string;
+  githubRepo?: string;
+  githubBranch?: string;
+  isPinned?: boolean;
+  shareVisibility?: string;
+  shareRole?: string;
+  lastEditedAt?: Date;
+  updatedAt?: Date;
+  files: Array<{ type?: string; language?: string; content?: string }>;
+}) => ({
+  roomId: room.roomId,
+  name: room.name || 'Untitled Workspace',
+  githubRepo: room.githubRepo || '',
+  githubBranch: room.githubBranch || '',
+  isPinned: Boolean(room.isPinned),
+  shareVisibility: room.shareVisibility || 'signed-in',
+  shareRole: room.shareRole || 'editor',
+  fileCount: room.files.filter((f) => f.type !== 'folder').length,
+  totalBytes: getRoomTotalBytes(room.files),
+  languages: getRoomLanguages(room.files),
+  updatedAt: room.lastEditedAt || room.updatedAt
+});
+
 const requireAuth = (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
   const authHeader = req.headers.authorization;
   if (!authHeader || !authHeader.startsWith('Bearer ')) {
@@ -136,7 +292,7 @@ app.get('/', (req, res) => {
 
 app.post('/api/auth/google', async (req, res) => {
   try {
-    const { credential } = req.body;
+    const { credential, referralCode } = req.body;
     if (!credential) {
       res.status(400).json({ error: 'Missing Google credential' });
       return;
@@ -160,15 +316,29 @@ app.post('/api/auth/google', async (req, res) => {
 
     let user = await UserModel.findOne({ googleId: payload.sub });
     if (!user) {
+      const cleanRef = typeof referralCode === 'string' ? referralCode.trim().toLowerCase() : '';
+      const referrer = cleanRef ? await UserModel.findOne({ referralCode: cleanRef }) : null;
+
       user = await UserModel.create({
         googleId: payload.sub,
         name: payload.name || payload.email.split('@')[0],
         email: payload.email,
-        picture: payload.picture || ''
+        picture: payload.picture || '',
+        referralCode: crypto.randomBytes(4).toString('hex'),
+        referredBy: referrer ? referrer._id : null,
+        hasCompletedTour: false
       });
+
+      if (referrer && (referrer.referralBonusWorkspaces || 0) < MAX_REFERRAL_BONUS) {
+        referrer.referralBonusWorkspaces = (referrer.referralBonusWorkspaces || 0) + 1;
+        await referrer.save();
+      }
     } else {
       user.name = payload.name || user.name;
       user.picture = payload.picture || user.picture;
+      if (!user.referralCode) {
+        user.referralCode = crypto.randomBytes(4).toString('hex');
+      }
       await user.save();
     }
 
@@ -189,7 +359,10 @@ app.post('/api/auth/google', async (req, res) => {
         id: user._id.toString(),
         name: user.name,
         email: user.email,
-        picture: user.picture
+        picture: user.picture,
+        referralCode: user.referralCode,
+        referralBonusWorkspaces: Math.min(MAX_REFERRAL_BONUS, user.referralBonusWorkspaces || 0),
+        hasCompletedTour: Boolean(user.hasCompletedTour)
       }
     });
   } catch (error) {
@@ -198,33 +371,44 @@ app.post('/api/auth/google', async (req, res) => {
   }
 });
 
-app.get('/api/auth/me', requireAuth, (req: AuthenticatedRequest, res) => {
+app.get('/api/auth/me', requireAuth, async (req: AuthenticatedRequest, res) => {
+  const info = await ensureUserReferralAndLimit(req.user!.userId);
   res.json({
     user: {
       id: req.user!.userId,
       name: req.user!.name,
       email: req.user!.email,
-      picture: req.user!.picture || ''
+      picture: req.user!.picture || '',
+      referralCode: info.referralCode,
+      referralBonusWorkspaces: info.bonus,
+      hasCompletedTour: info.hasCompletedTour
     }
   });
 });
 
+app.post('/api/auth/tour-complete', requireAuth, async (req: AuthenticatedRequest, res) => {
+  try {
+    await UserModel.findByIdAndUpdate(req.user!.userId, { $set: { hasCompletedTour: true } });
+    res.json({ success: true });
+  } catch {
+    res.status(500).json({ error: 'Failed to save tour state' });
+  }
+});
+
 app.get('/api/rooms', requireAuth, async (req: AuthenticatedRequest, res) => {
   try {
-    const userRooms = await RoomModel.find({ createdBy: req.user!.userId })
-      .sort({ updatedAt: -1 })
-      .select('roomId name githubRepo githubBranch files createdAt updatedAt');
+    const [userRooms, quotaInfo] = await Promise.all([
+      RoomModel.find({ createdBy: req.user!.userId }).sort({ isPinned: -1, lastEditedAt: -1, updatedAt: -1 }),
+      ensureUserReferralAndLimit(req.user!.userId)
+    ]);
 
     res.json({
-      rooms: userRooms.map((room) => ({
-        roomId: room.roomId,
-        name: room.name || 'Untitled Workspace',
-        githubRepo: room.githubRepo || '',
-        githubBranch: room.githubBranch || '',
-        fileCount: room.files.filter((f) => f.type !== 'folder').length,
-        languages: getRoomLanguages(room.files),
-        updatedAt: room.updatedAt
-      }))
+      rooms: userRooms.map(formatRoomSummary),
+      maxWorkspaces: quotaInfo.limit,
+      referralBonusWorkspaces: quotaInfo.bonus,
+      maxReferralBonus: MAX_REFERRAL_BONUS,
+      referralCode: quotaInfo.referralCode,
+      hasCompletedTour: quotaInfo.hasCompletedTour
     });
   } catch (error) {
     console.error('Error listing rooms:', error);
@@ -309,17 +493,28 @@ app.get('/api/github/repos', requireAuth, async (req: AuthenticatedRequest, res)
   try {
     const user = await UserModel.findById(req.user!.userId).select('githubAccessToken');
     if (!user?.githubAccessToken) {
-      res.status(400).json({ error: 'GitHub account is not connected' });
+      res.status(400).json({ error: 'GitHub account is not connected', needsReconnect: true });
       return;
     }
 
-    const repos = await githubFetch(
-      'https://api.github.com/user/repos?sort=updated&per_page=50&affiliation=owner,collaborator',
+    const firstPage = await githubFetch(
+      'https://api.github.com/user/repos?sort=updated&per_page=100&affiliation=owner,collaborator,organization_member',
       user.githubAccessToken
     );
 
+    const allRepos = Array.isArray(firstPage) ? [...firstPage] : [];
+    if (allRepos.length === 100) {
+      const secondPage = await githubFetch(
+        'https://api.github.com/user/repos?sort=updated&per_page=100&page=2&affiliation=owner,collaborator,organization_member',
+        user.githubAccessToken
+      );
+      if (Array.isArray(secondPage)) {
+        allRepos.push(...secondPage);
+      }
+    }
+
     res.json({
-      repos: (Array.isArray(repos) ? repos : []).map((r: {
+      repos: allRepos.map((r: {
         id: number;
         full_name: string;
         name: string;
@@ -335,7 +530,52 @@ app.get('/api/github/repos', requireAuth, async (req: AuthenticatedRequest, res)
     });
   } catch (error) {
     console.error('GitHub repos error:', error);
-    res.status(500).json({ error: error instanceof Error ? error.message : 'Failed to fetch repositories' });
+    if (error instanceof GithubApiError && error.status === 401) {
+      res.status(401).json({
+        error: 'GitHub authorization expired or was revoked. Please reconnect GitHub.',
+        needsReconnect: true
+      });
+      return;
+    }
+    const status = error instanceof GithubApiError && error.status >= 400 && error.status < 600
+      ? error.status
+      : 500;
+    res.status(status).json({ error: error instanceof Error ? error.message : 'Failed to fetch repositories' });
+  }
+});
+
+app.get('/api/github/branches', requireAuth, async (req: AuthenticatedRequest, res) => {
+  try {
+    const repo = typeof req.query.repo === 'string' ? req.query.repo.trim() : '';
+    if (!repo) {
+      res.status(400).json({ error: 'Repository is required' });
+      return;
+    }
+    const user = await UserModel.findById(req.user!.userId).select('githubAccessToken');
+    if (!user?.githubAccessToken) {
+      res.status(400).json({ error: 'GitHub account is not connected', needsReconnect: true });
+      return;
+    }
+    const branches = await githubFetch(
+      `https://api.github.com/repos/${repo}/branches?per_page=50`,
+      user.githubAccessToken
+    );
+    res.json({
+      branches: (Array.isArray(branches) ? branches : []).map((b: { name: string }) => b.name)
+    });
+  } catch (error) {
+    console.error('GitHub branches error:', error);
+    if (error instanceof GithubApiError && error.status === 401) {
+      res.status(401).json({
+        error: 'GitHub authorization expired or was revoked. Please reconnect GitHub.',
+        needsReconnect: true
+      });
+      return;
+    }
+    const status = error instanceof GithubApiError && error.status >= 400 && error.status < 600
+      ? error.status
+      : 500;
+    res.status(status).json({ error: error instanceof Error ? error.message : 'Failed to fetch branches' });
   }
 });
 
@@ -391,15 +631,23 @@ app.post('/api/github/preview-import', requireAuth, async (req: AuthenticatedReq
 
 app.post('/api/rooms/import-github', requireAuth, async (req: AuthenticatedRequest, res) => {
   try {
-    const existingCount = await RoomModel.countDocuments({ createdBy: req.user!.userId });
-    if (existingCount >= 2) {
-      res.status(403).json({ error: 'Workspace limit reached. Maximum 2 workspaces allowed per account.' });
+    const [existingCount, quotaInfo] = await Promise.all([
+      RoomModel.countDocuments({ createdBy: req.user!.userId }),
+      ensureUserReferralAndLimit(req.user!.userId)
+    ]);
+    if (existingCount >= quotaInfo.limit) {
+      res.status(403).json({ error: `Workspace limit reached. Maximum ${quotaInfo.limit} workspaces allowed.` });
       return;
     }
 
     const repoFullName = typeof req.body?.repoFullName === 'string' ? req.body.repoFullName.trim() : '';
     const branch = typeof req.body?.branch === 'string' && req.body.branch.trim() ? req.body.branch.trim() : 'main';
     const rawName = typeof req.body?.workspaceName === 'string' ? req.body.workspaceName.trim() : '';
+
+    if (rawName && !WORKSPACE_NAME_REGEX.test(rawName)) {
+      res.status(400).json({ error: 'Workspace name can only contain letters, numbers, spaces, hyphens, and underscores.' });
+      return;
+    }
 
     if (!repoFullName) {
       res.status(400).json({ error: 'Repository is required' });
@@ -411,6 +659,12 @@ app.post('/api/rooms/import-github', requireAuth, async (req: AuthenticatedReque
       res.status(400).json({ error: 'GitHub account is not connected' });
       return;
     }
+
+    const refData = await githubFetch(
+      `https://api.github.com/repos/${repoFullName}/git/ref/heads/${encodeURIComponent(branch)}`,
+      user.githubAccessToken
+    );
+    const baseCommitSha = refData?.object?.sha || '';
 
     const treeData = await githubFetch(
       `https://api.github.com/repos/${repoFullName}/git/trees/${encodeURIComponent(branch)}?recursive=1`,
@@ -484,7 +738,8 @@ app.post('/api/rooms/import-github', requireAuth, async (req: AuthenticatedReque
       importedFiles.push(...results);
     }
 
-    const workspaceName = rawName ? rawName.slice(0, 40) : (repoFullName.split('/')[1] || repoFullName).slice(0, 40);
+    const fallbackName = (repoFullName.split('/')[1] || repoFullName).replace(/[^a-zA-Z0-9-_ ]/g, '-').slice(0, 40) || 'Imported Workspace';
+    const workspaceName = rawName ? rawName.slice(0, 40) : fallbackName;
     const roomId = crypto.randomUUID();
     const room = await RoomModel.create({
       roomId,
@@ -492,25 +747,251 @@ app.post('/api/rooms/import-github', requireAuth, async (req: AuthenticatedReque
       createdBy: req.user!.userId,
       githubRepo: repoFullName,
       githubBranch: branch,
+      githubBaseCommitSha: baseCommitSha,
+      lastEditedAt: new Date(),
       files: importedFiles
     });
 
     res.status(201).json({
-      room: {
-        roomId: room.roomId,
-        name: room.name,
-        githubRepo: room.githubRepo,
-        githubBranch: room.githubBranch,
-        fileCount: keptBlobs.length,
-        languages: getRoomLanguages(room.files),
-        updatedAt: room.updatedAt
-      },
+      room: formatRoomSummary(room),
       totalBytes,
       skippedCount
     });
   } catch (error) {
     console.error('GitHub import error:', error);
     res.status(500).json({ error: error instanceof Error ? error.message : 'Failed to import repository' });
+  }
+});
+
+app.get('/api/room/:roomId/git-status', requireAuth, async (req: AuthenticatedRequest, res) => {
+  try {
+    const roomId = Array.isArray(req.params.roomId) ? req.params.roomId[0] : req.params.roomId;
+    const room = await RoomModel.findOne({ roomId });
+    if (!room) {
+      res.status(404).json({ error: 'Workspace not found' });
+      return;
+    }
+    const access = getUserRoomAccess(room, req.user!);
+    if (!access.allowed) {
+      res.status(403).json({ error: 'Access denied' });
+      return;
+    }
+    if (!room.githubRepo) {
+      res.status(400).json({ error: 'Not linked to GitHub' });
+      return;
+    }
+
+    const user = await UserModel.findById(req.user!.userId).select('githubAccessToken');
+    if (!user?.githubAccessToken) {
+      res.status(400).json({ error: 'GitHub not connected' });
+      return;
+    }
+
+    const repo = room.githubRepo;
+    const branch = room.githubBranch || 'main';
+    const token = user.githubAccessToken;
+
+    const [refData, treeData, commitsData] = await Promise.all([
+      githubFetch(`https://api.github.com/repos/${repo}/git/ref/heads/${encodeURIComponent(branch)}`, token),
+      githubFetch(`https://api.github.com/repos/${repo}/git/trees/${encodeURIComponent(branch)}?recursive=1`, token),
+      githubFetch(`https://api.github.com/repos/${repo}/commits?sha=${encodeURIComponent(branch)}&per_page=5`, token)
+    ]);
+
+    const remoteHeadSha = refData?.object?.sha || '';
+    const remoteBehind = Boolean(room.githubBaseCommitSha && remoteHeadSha && room.githubBaseCommitSha !== remoteHeadSha);
+
+    const remoteBlobMap = new Map<string, string>();
+    for (const item of (treeData.tree || []) as Array<{ path: string; type: string; sha: string }>) {
+      if (item.type === 'blob') {
+        remoteBlobMap.set(item.path, item.sha);
+      }
+    }
+
+    const localEditable = room.files.filter((f) => f.type !== 'folder');
+    const changedItems: Array<{ path: string; status: 'added' | 'modified'; remoteSha?: string; content: string }> = [];
+
+    for (const file of localEditable) {
+      const remoteSha = remoteBlobMap.get(file.name);
+      if (!remoteSha) {
+        changedItems.push({ path: file.name, status: 'added', content: file.content || '' });
+      } else {
+        const localSha = computeGitBlobSha(file.content || '');
+        if (localSha !== remoteSha) {
+          changedItems.push({ path: file.name, status: 'modified', remoteSha, content: file.content || '' });
+        }
+      }
+    }
+
+    const changedFiles = await Promise.all(
+      changedItems.slice(0, 15).map(async (item) => {
+        if (item.status === 'added') {
+          const lines = item.content ? item.content.split('\n') : [];
+          return {
+            path: item.path,
+            status: item.status,
+            additions: lines.length,
+            deletions: 0,
+            diffPreview: lines.slice(0, 12).map((l) => `+ ${l}`)
+          };
+        }
+        try {
+          const blob = await githubFetch(`https://api.github.com/repos/${repo}/git/blobs/${item.remoteSha}`, token);
+          const remoteContent = blob.encoding === 'base64'
+            ? Buffer.from(blob.content || '', 'base64').toString('utf8')
+            : (blob.content || '');
+          const diff = computeSimpleLineDiff(remoteContent, item.content);
+          return {
+            path: item.path,
+            status: item.status,
+            additions: diff.additions,
+            deletions: diff.deletions,
+            diffPreview: diff.preview
+          };
+        } catch {
+          return {
+            path: item.path,
+            status: item.status,
+            additions: 0,
+            deletions: 0,
+            diffPreview: []
+          };
+        }
+      })
+    );
+
+    const commits = (Array.isArray(commitsData) ? commitsData : []).map((c: {
+      sha: string;
+      html_url: string;
+      commit: { message: string; author: { name: string; date: string } };
+    }) => ({
+      sha: c.sha.slice(0, 7),
+      message: (c.commit?.message || '').split('\n')[0],
+      author: c.commit?.author?.name || 'Unknown',
+      date: c.commit?.author?.date || '',
+      url: c.html_url
+    }));
+
+    res.json({
+      repo,
+      branch,
+      remoteHeadSha,
+      remoteBehind,
+      changedCount: changedItems.length,
+      changedFiles,
+      commits
+    });
+  } catch (error) {
+    console.error('Git status error:', error);
+    res.status(500).json({ error: error instanceof Error ? error.message : 'Failed to load git status' });
+  }
+});
+
+app.post('/api/room/:roomId/pull-github', requireAuth, async (req: AuthenticatedRequest, res) => {
+  try {
+    const roomId = Array.isArray(req.params.roomId) ? req.params.roomId[0] : req.params.roomId;
+    const room = await RoomModel.findOne({ roomId });
+    if (!room) {
+      res.status(404).json({ error: 'Workspace not found' });
+      return;
+    }
+    const access = getUserRoomAccess(room, req.user!);
+    if (!access.allowed || access.role !== 'editor') {
+      res.status(403).json({ error: 'Only editors can pull changes' });
+      return;
+    }
+    if (!room.githubRepo) {
+      res.status(400).json({ error: 'Not linked to GitHub' });
+      return;
+    }
+
+    const user = await UserModel.findById(req.user!.userId).select('githubAccessToken');
+    if (!user?.githubAccessToken) {
+      res.status(400).json({ error: 'GitHub not connected' });
+      return;
+    }
+
+    const branch = typeof req.body?.branch === 'string' && req.body.branch.trim()
+      ? req.body.branch.trim()
+      : (room.githubBranch || 'main');
+
+    const refData = await githubFetch(
+      `https://api.github.com/repos/${room.githubRepo}/git/ref/heads/${encodeURIComponent(branch)}`,
+      user.githubAccessToken
+    );
+    const treeData = await githubFetch(
+      `https://api.github.com/repos/${room.githubRepo}/git/trees/${encodeURIComponent(branch)}?recursive=1`,
+      user.githubAccessToken
+    );
+
+    const allItems: Array<{ path: string; type: string; sha: string; size?: number }> = treeData.tree || [];
+    const keptFolders: Array<{ path: string }> = [];
+    const keptBlobs: Array<{ path: string; sha: string; size: number }> = [];
+    let totalBytes = 0;
+
+    for (const item of allItems) {
+      if (item.type === 'tree') {
+        if (!item.path.split('/').some((p) => IGNORED_EXACT_NAMES.has(p))) {
+          keptFolders.push({ path: item.path });
+        }
+      } else if (item.type === 'blob' && !shouldSkipGitHubPath(item.path, item.size)) {
+        totalBytes += item.size || 0;
+        keptBlobs.push({ path: item.path, sha: item.sha, size: item.size || 0 });
+      }
+    }
+
+    if (totalBytes > MAX_IMPORT_BYTES) {
+      res.status(413).json({ error: 'Repository exceeds the 10 MB limit.' });
+      return;
+    }
+
+    const pulledFiles: Array<{ id: string; name: string; type: 'file' | 'folder'; language: string; content: string }> = [];
+    for (const folder of keptFolders) {
+      if (keptBlobs.some((b) => b.path.startsWith(`${folder.path}/`))) {
+        pulledFiles.push({
+          id: crypto.randomUUID(),
+          name: folder.path,
+          type: 'folder',
+          language: 'text',
+          content: ''
+        });
+      }
+    }
+
+    const batchSize = 10;
+    for (let i = 0; i < keptBlobs.length; i += batchSize) {
+      const batch = keptBlobs.slice(i, i + batchSize);
+      const results = await Promise.all(
+        batch.map(async (blob) => {
+          const blobData = await githubFetch(
+            `https://api.github.com/repos/${room.githubRepo}/git/blobs/${blob.sha}`,
+            user.githubAccessToken
+          );
+          const content = blobData.encoding === 'base64'
+            ? Buffer.from(blobData.content || '', 'base64').toString('utf8')
+            : (blobData.content || '');
+          return {
+            id: crypto.randomUUID(),
+            name: blob.path,
+            type: 'file' as const,
+            language: detectLanguage(blob.path),
+            content
+          };
+        })
+      );
+      pulledFiles.push(...results);
+    }
+
+    room.githubBranch = branch;
+    room.githubBaseCommitSha = refData?.object?.sha || '';
+    room.lastEditedAt = new Date();
+    room.set('files', pulledFiles);
+    await room.save();
+
+    broadcastFilesSync(roomId, room.files);
+    res.json({ files: room.files, branch });
+  } catch (error) {
+    console.error('Git pull error:', error);
+    res.status(500).json({ error: error instanceof Error ? error.message : 'Failed to pull from GitHub' });
   }
 });
 
@@ -524,6 +1005,11 @@ app.post('/api/room/:roomId/push-github', requireAuth, async (req: Authenticated
     const room = await RoomModel.findOne({ roomId });
     if (!room) {
       res.status(404).json({ error: 'Workspace not found' });
+      return;
+    }
+    const access = getUserRoomAccess(room, req.user!);
+    if (!access.allowed || access.role !== 'editor') {
+      res.status(403).json({ error: 'Only editors can push to GitHub' });
       return;
     }
     if (!room.githubRepo) {
@@ -622,6 +1108,9 @@ app.post('/api/room/:roomId/push-github', requireAuth, async (req: Authenticated
       }
     );
 
+    room.githubBaseCommitSha = newCommit.sha;
+    await room.save();
+
     res.json({
       success: true,
       commitSha: newCommit.sha,
@@ -633,37 +1122,94 @@ app.post('/api/room/:roomId/push-github', requireAuth, async (req: Authenticated
   }
 });
 
-app.post('/api/rooms', requireAuth, async (req: AuthenticatedRequest, res) => {
+app.post('/api/rooms/sample', requireAuth, async (req: AuthenticatedRequest, res) => {
   try {
-    const existingCount = await RoomModel.countDocuments({ createdBy: req.user!.userId });
-    if (existingCount >= 2) {
-      res.status(403).json({ error: 'Workspace limit reached. Maximum 2 workspaces allowed per account.' });
+    const [existingCount, quotaInfo] = await Promise.all([
+      RoomModel.countDocuments({ createdBy: req.user!.userId }),
+      ensureUserReferralAndLimit(req.user!.userId)
+    ]);
+    if (existingCount >= quotaInfo.limit) {
+      res.status(403).json({ error: `Workspace limit reached. Maximum ${quotaInfo.limit} workspaces allowed.` });
       return;
     }
 
-    const rawName = req.body?.name;
-    const workspaceName = typeof rawName === 'string' && rawName.trim()
-      ? rawName.trim().slice(0, 40)
-      : 'Untitled Workspace';
+    const room = await RoomModel.create({
+      roomId: crypto.randomUUID(),
+      name: 'Try editing with a friend',
+      createdBy: req.user!.userId,
+      lastEditedAt: new Date(),
+      files: SAMPLE_WORKSPACE_FILES.map((f) => ({
+        id: crypto.randomUUID(),
+        name: f.name,
+        type: f.type,
+        language: f.language,
+        content: f.content
+      }))
+    });
+
+    res.status(201).json({ room: formatRoomSummary(room) });
+  } catch (error) {
+    console.error('Error creating sample room:', error);
+    res.status(500).json({ error: 'Failed to create sample workspace' });
+  }
+});
+
+app.post('/api/rooms', requireAuth, async (req: AuthenticatedRequest, res) => {
+  try {
+    const [existingCount, quotaInfo] = await Promise.all([
+      RoomModel.countDocuments({ createdBy: req.user!.userId }),
+      ensureUserReferralAndLimit(req.user!.userId)
+    ]);
+    if (existingCount >= quotaInfo.limit) {
+      res.status(403).json({ error: `Workspace limit reached. Maximum ${quotaInfo.limit} workspaces allowed.` });
+      return;
+    }
+
+    const rawName = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
+    if (!rawName) {
+      res.status(400).json({ error: 'Workspace name is required.' });
+      return;
+    }
+    if (!WORKSPACE_NAME_REGEX.test(rawName)) {
+      res.status(400).json({ error: 'Workspace name can only contain letters, numbers, spaces, hyphens, and underscores.' });
+      return;
+    }
+
+    const incomingFiles = Array.isArray(req.body?.files) ? req.body.files : [];
+    const sanitizedFiles: Array<{ id: string; name: string; type: 'file' | 'folder'; language: string; content: string }> = [];
+    let totalBytes = 0;
+
+    for (const item of incomingFiles) {
+      if (!item || typeof item.name !== 'string') continue;
+      const cleanPath = item.name.trim().replace(/^\/+|\/+$/g, '');
+      if (!cleanPath) continue;
+      const itemType = item.type === 'folder' ? 'folder' : 'file';
+      const content = itemType === 'folder' || typeof item.content !== 'string' ? '' : item.content;
+      totalBytes += Buffer.byteLength(content, 'utf8');
+      if (totalBytes > MAX_IMPORT_BYTES) {
+        res.status(413).json({ error: 'Workspace files exceed the 10 MB limit.' });
+        return;
+      }
+      sanitizedFiles.push({
+        id: crypto.randomUUID(),
+        name: cleanPath,
+        type: itemType,
+        language: itemType === 'folder' ? 'text' : detectLanguage(cleanPath),
+        content
+      });
+    }
 
     const roomId = crypto.randomUUID();
     const room = await RoomModel.create({
       roomId,
-      name: workspaceName,
+      name: rawName,
       createdBy: req.user!.userId,
-      files: []
+      lastEditedAt: new Date(),
+      files: sanitizedFiles
     });
 
     res.status(201).json({
-      room: {
-        roomId: room.roomId,
-        name: room.name,
-        githubRepo: room.githubRepo || '',
-        githubBranch: room.githubBranch || '',
-        fileCount: 0,
-        languages: [],
-        updatedAt: room.updatedAt
-      }
+      room: formatRoomSummary(room)
     });
   } catch (error) {
     console.error('Error creating room:', error);
@@ -671,18 +1217,91 @@ app.post('/api/rooms', requireAuth, async (req: AuthenticatedRequest, res) => {
   }
 });
 
+app.post('/api/rooms/:roomId/duplicate', requireAuth, async (req: AuthenticatedRequest, res) => {
+  try {
+    const [existingCount, quotaInfo] = await Promise.all([
+      RoomModel.countDocuments({ createdBy: req.user!.userId }),
+      ensureUserReferralAndLimit(req.user!.userId)
+    ]);
+    if (existingCount >= quotaInfo.limit) {
+      res.status(403).json({ error: `Workspace limit reached. Maximum ${quotaInfo.limit} workspaces allowed.` });
+      return;
+    }
+
+    const roomId = Array.isArray(req.params.roomId) ? req.params.roomId[0] : req.params.roomId;
+    const source = await RoomModel.findOne({ roomId, createdBy: req.user!.userId });
+    if (!source) {
+      res.status(404).json({ error: 'Workspace not found' });
+      return;
+    }
+
+    const copyName = `${source.name} copy`.slice(0, 40);
+    const clonedFiles = source.files.map((f) => ({
+      id: crypto.randomUUID(),
+      name: f.name,
+      type: f.type,
+      language: f.language,
+      content: f.content
+    }));
+
+    const copyRoom = await RoomModel.create({
+      roomId: crypto.randomUUID(),
+      name: copyName,
+      createdBy: req.user!.userId,
+      githubRepo: source.githubRepo,
+      githubBranch: source.githubBranch,
+      githubBaseCommitSha: source.githubBaseCommitSha,
+      lastEditedAt: new Date(),
+      files: clonedFiles
+    });
+
+    res.status(201).json({ room: formatRoomSummary(copyRoom) });
+  } catch (error) {
+    console.error('Error duplicating room:', error);
+    res.status(500).json({ error: 'Failed to duplicate workspace' });
+  }
+});
+
 app.patch('/api/rooms/:roomId', requireAuth, async (req: AuthenticatedRequest, res) => {
   try {
     const roomId = Array.isArray(req.params.roomId) ? req.params.roomId[0] : req.params.roomId;
-    const rawName = typeof req.body?.name === 'string' ? req.body.name.trim().slice(0, 40) : '';
-    if (!rawName) {
-      res.status(400).json({ error: 'Workspace name is required' });
-      return;
+    const updates: Record<string, unknown> = {};
+
+    if (req.body?.name !== undefined) {
+      const rawName = typeof req.body.name === 'string' ? req.body.name.trim() : '';
+      if (!rawName) {
+        res.status(400).json({ error: 'Workspace name is required' });
+        return;
+      }
+      if (!WORKSPACE_NAME_REGEX.test(rawName)) {
+        res.status(400).json({ error: 'Workspace name can only contain letters, numbers, spaces, hyphens, and underscores.' });
+        return;
+      }
+      updates.name = rawName;
+      updates.lastEditedAt = new Date();
+    }
+
+    if (typeof req.body?.isPinned === 'boolean') {
+      updates.isPinned = req.body.isPinned;
+    }
+
+    if (req.body?.shareVisibility === 'signed-in' || req.body?.shareVisibility === 'invited') {
+      updates.shareVisibility = req.body.shareVisibility;
+    }
+
+    if (req.body?.shareRole === 'editor' || req.body?.shareRole === 'viewer') {
+      updates.shareRole = req.body.shareRole;
+    }
+
+    if (Array.isArray(req.body?.invitedEmails)) {
+      updates.invitedEmails = req.body.invitedEmails
+        .filter((e: unknown) => typeof e === 'string' && e.trim().includes('@'))
+        .map((e: string) => e.trim().toLowerCase());
     }
 
     const updated = await RoomModel.findOneAndUpdate(
       { roomId, createdBy: req.user!.userId },
-      { $set: { name: rawName } },
+      { $set: updates },
       { new: true }
     );
 
@@ -692,19 +1311,32 @@ app.patch('/api/rooms/:roomId', requireAuth, async (req: AuthenticatedRequest, r
     }
 
     res.json({
-      room: {
-        roomId: updated.roomId,
-        name: updated.name,
-        githubRepo: updated.githubRepo || '',
-        githubBranch: updated.githubBranch || '',
-        fileCount: updated.files.filter((f) => f.type !== 'folder').length,
-        languages: getRoomLanguages(updated.files),
-        updatedAt: updated.updatedAt
-      }
+      room: formatRoomSummary(updated),
+      shareVisibility: updated.shareVisibility,
+      shareRole: updated.shareRole,
+      invitedEmails: updated.invitedEmails
     });
   } catch (error) {
-    console.error('Error renaming room:', error);
-    res.status(500).json({ error: 'Failed to rename workspace' });
+    console.error('Error updating room:', error);
+    res.status(500).json({ error: 'Failed to update workspace' });
+  }
+});
+
+app.post('/api/room/:roomId/regenerate-link', requireAuth, async (req: AuthenticatedRequest, res) => {
+  try {
+    const roomId = Array.isArray(req.params.roomId) ? req.params.roomId[0] : req.params.roomId;
+    const room = await RoomModel.findOne({ roomId, createdBy: req.user!.userId });
+    if (!room) {
+      res.status(404).json({ error: 'Only the workspace owner can regenerate the invite link' });
+      return;
+    }
+    const newRoomId = crypto.randomUUID();
+    room.roomId = newRoomId;
+    await room.save();
+    res.json({ roomId: newRoomId });
+  } catch (error) {
+    console.error('Error regenerating link:', error);
+    res.status(500).json({ error: 'Failed to regenerate invite link' });
   }
 });
 
@@ -731,24 +1363,31 @@ app.delete('/api/rooms/:roomId', requireAuth, async (req: AuthenticatedRequest, 
 app.get('/api/room/:roomId', requireAuth, async (req: AuthenticatedRequest, res) => {
   try {
     const roomId = Array.isArray(req.params.roomId) ? req.params.roomId[0] : req.params.roomId;
-    let room = await RoomModel.findOne({ roomId });
+    const room = await RoomModel.findOne({ roomId });
 
     if (!room) {
-      const existingCount = await RoomModel.countDocuments({ createdBy: req.user!.userId });
-      if (existingCount >= 2) {
-        res.status(403).json({ error: 'Workspace limit reached. Maximum 2 workspaces allowed per account.' });
-        return;
-      }
-
-      room = await RoomModel.create({
-        roomId,
-        name: 'Untitled Workspace',
-        createdBy: req.user!.userId,
-        files: []
-      });
+      res.status(404).json({ error: 'Workspace not found or you do not have access.' });
+      return;
     }
 
-    res.json(room);
+    const access = getUserRoomAccess(room, req.user!);
+    if (!access.allowed) {
+      res.status(403).json({ error: 'You do not have access to this workspace. Ask the owner to invite your email.' });
+      return;
+    }
+
+    res.json({
+      roomId: room.roomId,
+      name: room.name,
+      githubRepo: room.githubRepo,
+      githubBranch: room.githubBranch,
+      files: room.files,
+      isOwner: access.isOwner,
+      userRole: access.role,
+      shareVisibility: room.shareVisibility || 'signed-in',
+      shareRole: room.shareRole || 'editor',
+      invitedEmails: access.isOwner ? (room.invitedEmails || []) : []
+    });
   } catch (error) {
     console.error('Error fetching room:', error);
     res.status(500).json({ error: 'Failed to fetch room data' });
@@ -772,13 +1411,24 @@ app.post('/api/room/:roomId/files', requireAuth, async (req: AuthenticatedReques
       return;
     }
 
+    const access = getUserRoomAccess(room, req.user!);
+    if (!access.allowed || access.role !== 'editor') {
+      res.status(403).json({ error: 'You have view-only access in this workspace' });
+      return;
+    }
+
     const duplicate = room.files.some((f) => f.name.toLowerCase() === rawName.toLowerCase() && f.type === itemType);
     if (duplicate) {
-      res.status(409).json({ error: `${itemType === 'folder' ? 'Folder' : 'File'} already exists` });
+      res.status(409).json({ error: `A ${itemType} named "${rawName}" already exists` });
       return;
     }
 
     const initialContent = itemType === 'folder' || typeof req.body?.content !== 'string' ? '' : req.body.content;
+    const nextTotalBytes = getRoomTotalBytes(room.files) + Buffer.byteLength(initialContent, 'utf8');
+    if (nextTotalBytes > MAX_IMPORT_BYTES) {
+      res.status(413).json({ error: 'Workspace size cannot exceed 10 MB' });
+      return;
+    }
 
     const newItem = {
       id: crypto.randomUUID(),
@@ -789,6 +1439,7 @@ app.post('/api/room/:roomId/files', requireAuth, async (req: AuthenticatedReques
     };
 
     room.files.push(newItem);
+    room.lastEditedAt = new Date();
     await room.save();
 
     broadcastFilesSync(roomId, room.files);
@@ -816,6 +1467,12 @@ app.patch('/api/room/:roomId/files/:fileId', requireAuth, async (req: Authentica
       return;
     }
 
+    const access = getUserRoomAccess(room, req.user!);
+    if (!access.allowed || access.role !== 'editor') {
+      res.status(403).json({ error: 'You have view-only access in this workspace' });
+      return;
+    }
+
     const target = room.files.find((f) => f.id === fileId);
     if (!target) {
       res.status(404).json({ error: 'Item not found' });
@@ -826,7 +1483,7 @@ app.patch('/api/room/:roomId/files/:fileId', requireAuth, async (req: Authentica
       (f) => f.id !== fileId && f.type === target.type && f.name.toLowerCase() === rawName.toLowerCase()
     );
     if (duplicate) {
-      res.status(409).json({ error: `${target.type === 'folder' ? 'Folder' : 'File'} already exists` });
+      res.status(409).json({ error: `A ${target.type} named "${rawName}" already exists` });
       return;
     }
 
@@ -845,12 +1502,53 @@ app.patch('/api/room/:roomId/files/:fileId', requireAuth, async (req: Authentica
       target.language = detectLanguage(rawName);
     }
 
+    room.lastEditedAt = new Date();
     await room.save();
     broadcastFilesSync(roomId, room.files);
     res.json({ files: room.files });
   } catch (error) {
     console.error('Error renaming file/folder:', error);
     res.status(500).json({ error: 'Failed to rename item' });
+  }
+});
+
+app.put('/api/room/:roomId/files/bulk-replace', requireAuth, async (req: AuthenticatedRequest, res) => {
+  try {
+    const roomId = Array.isArray(req.params.roomId) ? req.params.roomId[0] : req.params.roomId;
+    const updates = Array.isArray(req.body?.updates) ? req.body.updates : [];
+
+    const room = await RoomModel.findOne({ roomId });
+    if (!room) {
+      res.status(404).json({ error: 'Workspace not found' });
+      return;
+    }
+
+    const access = getUserRoomAccess(room, req.user!);
+    if (!access.allowed || access.role !== 'editor') {
+      res.status(403).json({ error: 'You have view-only access in this workspace' });
+      return;
+    }
+
+    const updateMap = new Map<string, string>();
+    for (const u of updates) {
+      if (u && typeof u.id === 'string' && typeof u.content === 'string') {
+        updateMap.set(u.id, u.content);
+      }
+    }
+
+    room.files.forEach((f) => {
+      if (updateMap.has(f.id)) {
+        f.content = updateMap.get(f.id)!;
+      }
+    });
+
+    room.lastEditedAt = new Date();
+    await room.save();
+    broadcastFilesSync(roomId, room.files);
+    res.json({ files: room.files });
+  } catch (error) {
+    console.error('Bulk replace error:', error);
+    res.status(500).json({ error: 'Failed to apply replace across files' });
   }
 });
 
@@ -862,6 +1560,12 @@ app.delete('/api/room/:roomId/files/:fileId', requireAuth, async (req: Authentic
     const room = await RoomModel.findOne({ roomId });
     if (!room) {
       res.status(404).json({ error: 'Workspace not found' });
+      return;
+    }
+
+    const access = getUserRoomAccess(room, req.user!);
+    if (!access.allowed || access.role !== 'editor') {
+      res.status(403).json({ error: 'You have view-only access in this workspace' });
       return;
     }
 
@@ -878,6 +1582,7 @@ app.delete('/api/room/:roomId/files/:fileId', requireAuth, async (req: Authentic
       room.files.pull(target._id);
     }
 
+    room.lastEditedAt = new Date();
     await room.save();
 
     broadcastFilesSync(roomId, room.files);
@@ -897,6 +1602,11 @@ interface UserData {
   color: string;
   picture: string;
   activeFile?: string;
+  activeFileId?: string;
+  activeLine?: number;
+  voiceJoined?: boolean;
+  isMuted?: boolean;
+  role?: 'editor' | 'viewer';
 }
 
 const rooms = new Map<string, Map<WebSocket, UserData>>();
@@ -911,7 +1621,7 @@ const flushFileSave = async (saveKey: string) => {
   try {
     await RoomModel.updateOne(
       { roomId: entry.roomId, "files.id": entry.fileId },
-      { $set: { "files.$.content": entry.content } }
+      { $set: { "files.$.content": entry.content, lastEditedAt: new Date() } }
     );
     const roomClients = rooms.get(entry.roomId);
     if (roomClients) {
@@ -966,15 +1676,33 @@ const broadcastFilesSync = (roomId: string, files: unknown) => {
 
 wss.on('connection', (ws) => {
   let currentRoom = '';
-  console.log('New client connected');
 
   ws.on('message', async (messageAsString) => {
     const data = JSON.parse(messageAsString.toString());
 
     if (data.type === 'join') {
       currentRoom = data.roomId;
-      const userName = data.userName || 'User';
-      const userPicture = data.userPicture || '';
+      let userName = data.userName || 'User';
+      let userPicture = data.userPicture || '';
+      let role: 'editor' | 'viewer' = 'editor';
+
+      if (data.token) {
+        try {
+          const decoded = jwt.verify(data.token, JWT_SECRET) as JwtPayload;
+          userName = decoded.name || userName;
+          userPicture = decoded.picture || userPicture;
+          const roomDoc = await RoomModel.findOne({ roomId: currentRoom }).select('createdBy shareVisibility shareRole invitedEmails');
+          if (roomDoc) {
+            const access = getUserRoomAccess(roomDoc, decoded);
+            if (!access.allowed) {
+              ws.close();
+              return;
+            }
+            role = access.role;
+          }
+        } catch {
+        }
+      }
 
       if (!rooms.has(currentRoom)) {
         rooms.set(currentRoom, new Map());
@@ -984,16 +1712,26 @@ wss.on('connection', (ws) => {
         id: crypto.randomUUID(),
         name: userName,
         color: getRandomColor(),
-        picture: userPicture
+        picture: userPicture,
+        voiceJoined: false,
+        isMuted: true,
+        role
       };
 
       rooms.get(currentRoom)!.set(ws, userData);
-      console.log(`User ${userName} joined room: ${currentRoom}. Total users: ${rooms.get(currentRoom)!.size}`);
-
+      if (ws.readyState === WebSocket.OPEN) {
+        ws.send(JSON.stringify({
+          type: 'welcome',
+          selfId: userData.id
+        }));
+      }
       broadcastRoomUsers(currentRoom);
     }
     else if (data.type === 'code_change') {
       const roomClients = rooms.get(currentRoom);
+      const sender = roomClients?.get(ws);
+      if (sender?.role === 'viewer') return;
+
       if (roomClients) {
         roomClients.forEach((userData, client) => {
           if (client !== ws && client.readyState === WebSocket.OPEN) {
@@ -1022,6 +1760,10 @@ wss.on('connection', (ws) => {
       });
     }
     else if (data.type === 'save_file') {
+      const roomClients = rooms.get(currentRoom);
+      const sender = roomClients?.get(ws);
+      if (sender?.role === 'viewer') return;
+
       const saveKey = `${currentRoom}:${data.fileId}`;
       if (pendingSaves.has(saveKey)) {
         await flushFileSave(saveKey);
@@ -1029,7 +1771,7 @@ wss.on('connection', (ws) => {
         try {
           await RoomModel.updateOne(
             { roomId: currentRoom, "files.id": data.fileId },
-            { $set: { "files.$.content": data.content } }
+            { $set: { "files.$.content": data.content, lastEditedAt: new Date() } }
           );
           if (ws.readyState === WebSocket.OPEN) {
             ws.send(JSON.stringify({ type: 'file_saved', fileId: data.fileId }));
@@ -1045,14 +1787,45 @@ wss.on('connection', (ws) => {
         const sender = roomClients.get(ws);
         if (sender) {
           sender.activeFile = typeof data.fileName === 'string' ? data.fileName : '';
+          sender.activeFileId = typeof data.fileId === 'string' ? data.fileId : '';
+          sender.activeLine = typeof data.line === 'number' ? data.line : 1;
           broadcastRoomUsers(currentRoom);
         }
       }
     }
-    else if (data.type === 'typing') {
+    else if (data.type === 'voice_state') {
       const roomClients = rooms.get(currentRoom);
       if (roomClients) {
         const sender = roomClients.get(ws);
+        if (sender) {
+          sender.voiceJoined = Boolean(data.voiceJoined);
+          sender.isMuted = data.isMuted !== false;
+          broadcastRoomUsers(currentRoom);
+        }
+      }
+    }
+    else if (data.type === 'voice_signal') {
+      const roomClients = rooms.get(currentRoom);
+      if (roomClients) {
+        const sender = roomClients.get(ws);
+        if (!sender) return;
+        roomClients.forEach((userData, client) => {
+          if (userData.id === data.targetId && client.readyState === WebSocket.OPEN) {
+            client.send(JSON.stringify({
+              type: 'voice_signal',
+              fromId: sender.id,
+              signal: data.signal
+            }));
+          }
+        });
+      }
+    }
+    else if (data.type === 'typing') {
+      const roomClients = rooms.get(currentRoom);
+      const sender = roomClients?.get(ws);
+      if (sender?.role === 'viewer') return;
+
+      if (roomClients) {
         roomClients.forEach((userData, client) => {
           if (client !== ws && client.readyState === WebSocket.OPEN) {
             client.send(JSON.stringify({
@@ -1069,9 +1842,6 @@ wss.on('connection', (ws) => {
   ws.on('close', () => {
     if (currentRoom && rooms.has(currentRoom)) {
       const roomClients = rooms.get(currentRoom)!;
-      const userData = roomClients.get(ws);
-      console.log(`Client ${userData?.name} disconnected from room: ${currentRoom}`);
-
       roomClients.delete(ws);
 
       if (roomClients.size === 0) {

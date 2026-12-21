@@ -18,6 +18,12 @@ const roomSchema = new mongoose_1.default.Schema({
     createdBy: { type: mongoose_1.default.Schema.Types.ObjectId, ref: 'User' },
     githubRepo: { type: String, default: '' },
     githubBranch: { type: String, default: '' },
+    githubBaseCommitSha: { type: String, default: '' },
+    shareVisibility: { type: String, enum: ['signed-in', 'invited'], default: 'signed-in' },
+    shareRole: { type: String, enum: ['editor', 'viewer'], default: 'editor' },
+    invitedEmails: { type: [String], default: [] },
+    isPinned: { type: Boolean, default: false },
+    lastEditedAt: { type: Date, default: Date.now },
     files: [fileSchema]
 }, { timestamps: true });
 exports.RoomModel = mongoose_1.default.model('Room', roomSchema);

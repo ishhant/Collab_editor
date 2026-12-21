@@ -274,6 +274,25 @@ body,
   background-color: #1A1F2A !important;
 }
 
+.cs-speaker-line {
+  background-color: rgba(52, 211, 153, 0.14) !important;
+  box-shadow: inset 2px 0 0 #34D399;
+}
+
+@keyframes cs-speak-pulse {
+  0%, 100% {
+    box-shadow: 0 0 0 2px #34D399, 0 0 8px rgba(52, 211, 153, 0.55);
+  }
+  50% {
+    box-shadow: 0 0 0 3px #34D399, 0 0 14px rgba(52, 211, 153, 0.85);
+  }
+}
+
+.cs-avatar-speaking {
+  border-radius: 50%;
+  animation: cs-speak-pulse 1.2s ease-in-out infinite;
+}
+
 ::-webkit-scrollbar {
   width: 10px;
   height: 10px;

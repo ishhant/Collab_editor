@@ -10,8 +10,35 @@ export interface FileItem {
 
 export interface EditorSettings {
   fontSize: number;
+  tabSize: number;
   wordWrap: boolean;
   lineNumbers: boolean;
+}
+
+export interface GitChangedFile {
+  path: string;
+  status: 'added' | 'modified';
+  additions: number;
+  deletions: number;
+  diffPreview: string[];
+}
+
+export interface GitCommitSummary {
+  sha: string;
+  message: string;
+  author: string;
+  date: string;
+  url: string;
+}
+
+export interface GitStatusData {
+  repo: string;
+  branch: string;
+  remoteHeadSha: string;
+  remoteBehind: boolean;
+  changedCount: number;
+  changedFiles: GitChangedFile[];
+  commits: GitCommitSummary[];
 }
 
 type ActivityTab = 'explorer' | 'search' | 'git' | 'settings';
@@ -20,15 +47,25 @@ interface SidebarProps {
   files: FileItem[];
   activeFileId: string;
   typingByFile?: Record<string, string[]>;
+  userRole: 'editor' | 'viewer';
+  panelOpen: boolean;
+  onTogglePanel: (next?: boolean) => void;
   githubRepo?: string;
   githubBranch?: string;
+  gitStatus: GitStatusData | null;
+  isLoadingGitStatus: boolean;
+  onRefreshGitStatus: () => void;
+  onPullGithub: () => void;
+  isPullingGithub: boolean;
   editorSettings: EditorSettings;
   onChangeEditorSettings: (next: EditorSettings) => void;
   onOpenPushModal?: () => void;
+  onOpenShortcuts: () => void;
   onSelectFile: (id: string) => void;
   onCreateItem: (name: string, type: 'file' | 'folder', content?: string) => Promise<void>;
   onRenameItem: (id: string, newName: string) => Promise<void>;
   onDuplicateItem: (file: FileItem) => Promise<void>;
+  onBulkReplace: (updates: Array<{ id: string; content: string }>) => Promise<void>;
   onRequestDeleteItem: (item: FileItem) => void;
 }
 
@@ -133,6 +170,8 @@ const getFileBadge = (fileName: string, lang: string) => {
   return { label: 'TXT', color: '#98A2B5' };
 };
 
+const escapeRegExp = (str: string) => str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
 const buildTree = (items: FileItem[]): TreeNode[] => {
   const root: TreeNode[] = [];
   const folderMap = new Map<string, TreeNode>();
@@ -223,33 +262,52 @@ export const Sidebar = ({
   files,
   activeFileId,
   typingByFile = {},
+  userRole,
+  panelOpen,
+  onTogglePanel,
   githubRepo = '',
   githubBranch = '',
+  gitStatus,
+  isLoadingGitStatus,
+  onRefreshGitStatus,
+  onPullGithub,
+  isPullingGithub,
   editorSettings,
   onChangeEditorSettings,
   onOpenPushModal,
+  onOpenShortcuts,
   onSelectFile,
   onCreateItem,
   onRenameItem,
   onDuplicateItem,
+  onBulkReplace,
   onRequestDeleteItem
 }: SidebarProps) => {
   const [activeTab, setActiveTab] = useState<ActivityTab>('explorer');
-  const [panelOpen, setPanelOpen] = useState(true);
 
   const [creatingType, setCreatingType] = useState<'file' | 'folder' | null>(null);
   const [parentFolder, setParentFolder] = useState<string>('');
   const [selectedFolder, setSelectedFolder] = useState<string>('');
   const [newName, setNewName] = useState<string>('');
   const [createError, setCreateError] = useState<string>('');
+
   const [renamingId, setRenamingId] = useState<string | null>(null);
+  const [renamingType, setRenamingType] = useState<'file' | 'folder'>('file');
   const [renamingPrefix, setRenamingPrefix] = useState<string>('');
   const [renamingValue, setRenamingValue] = useState<string>('');
+  const [renameError, setRenameError] = useState<string>('');
+
   const [collapsedFolders, setCollapsedFolders] = useState<Record<string, boolean>>({});
   const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
+
   const [searchTerm, setSearchTerm] = useState('');
+  const [replaceTerm, setReplaceTerm] = useState('');
+  const [matchCase, setMatchCase] = useState(false);
+  const [wholeWord, setWholeWord] = useState(false);
+  const [useRegex, setUseRegex] = useState(false);
 
   const contextMenuRef = useRef<HTMLDivElement | null>(null);
+  const isEditor = userRole === 'editor';
 
   useEffect(() => {
     const closeMenu = (e: MouseEvent) => {
@@ -270,17 +328,29 @@ export const Sidebar = ({
 
   const handleActivityClick = (tab: ActivityTab) => {
     if (activeTab === tab) {
-      setPanelOpen(prev => !prev);
+      onTogglePanel();
     } else {
       setActiveTab(tab);
-      setPanelOpen(true);
+      onTogglePanel(true);
+      if (tab === 'git' && githubRepo) {
+        onRefreshGitStatus();
+      }
     }
   };
 
+  const getDuplicateWarning = (fullPath: string, itemType: 'file' | 'folder', excludeId?: string) => {
+    if (!fullPath) return '';
+    const exists = files.some(
+      (f) => f.id !== excludeId && (f.type === 'folder' ? 'folder' : 'file') === itemType && f.name.toLowerCase() === fullPath.toLowerCase()
+    );
+    return exists ? `A ${itemType} named "${fullPath}" already exists` : '';
+  };
+
   const startCreate = (type: 'file' | 'folder', folderPath?: string) => {
+    if (!isEditor) return;
     const targetFolder = folderPath !== undefined ? folderPath : selectedFolder;
     setActiveTab('explorer');
-    setPanelOpen(true);
+    onTogglePanel(true);
     setCreatingType(type);
     setParentFolder(targetFolder);
     setNewName('');
@@ -290,21 +360,29 @@ export const Sidebar = ({
     }
   };
 
-  const handleSubmitCreate = async () => {
-    if (!creatingType) return;
+  const liveCreatePath = (() => {
     const trimmed = newName.trim().replace(/^\/+|\/+$/g, '');
-    if (!trimmed) {
-      setCreatingType(null);
-      setParentFolder('');
+    if (!trimmed) return '';
+    return parentFolder ? `${parentFolder}/${trimmed}` : trimmed;
+  })();
+
+  const liveCreateDupError = creatingType && liveCreatePath
+    ? getDuplicateWarning(liveCreatePath, creatingType)
+    : '';
+
+  const handleSubmitCreate = async () => {
+    if (!creatingType || !liveCreatePath) return;
+    const dupErr = getDuplicateWarning(liveCreatePath, creatingType);
+    if (dupErr) {
+      setCreateError(dupErr);
       return;
     }
 
-    const fullPath = parentFolder ? `${parentFolder}/${trimmed}` : trimmed;
     try {
       setCreateError('');
-      await onCreateItem(fullPath, creatingType);
+      await onCreateItem(liveCreatePath, creatingType);
       if (creatingType === 'folder') {
-        setSelectedFolder(fullPath);
+        setSelectedFolder(liveCreatePath);
       }
       setCreatingType(null);
       setParentFolder('');
@@ -319,14 +397,16 @@ export const Sidebar = ({
     setCollapsedFolders(prev => ({ ...prev, [folderPath]: !prev[folderPath] }));
   };
 
-  const startRename = (id: string, fullPath: string) => {
+  const startRename = (id: string, fullPath: string, itemType: 'file' | 'folder') => {
+    if (!isEditor) return;
     const parts = fullPath.split('/');
     const base = parts[parts.length - 1];
     const prefix = parts.length > 1 ? `${parts.slice(0, -1).join('/')}/` : '';
     setRenamingId(id);
+    setRenamingType(itemType);
     setRenamingPrefix(prefix);
     setRenamingValue(base);
-    setCreateError('');
+    setRenameError('');
   };
 
   const submitRename = async () => {
@@ -334,15 +414,21 @@ export const Sidebar = ({
     const trimmed = renamingValue.trim().replace(/^\/+|\/+$/g, '');
     if (!trimmed) {
       setRenamingId(null);
+      setRenameError('');
       return;
     }
     const nextFullPath = `${renamingPrefix}${trimmed}`;
+    const dupErr = getDuplicateWarning(nextFullPath, renamingType, renamingId);
+    if (dupErr) {
+      setRenameError(dupErr);
+      return;
+    }
     try {
+      setRenameError('');
       await onRenameItem(renamingId, nextFullPath);
       setRenamingId(null);
     } catch (err) {
-      setCreateError(err instanceof Error ? err.message : 'Failed to rename');
-      setRenamingId(null);
+      setRenameError(err instanceof Error ? err.message : 'Failed to rename');
     }
   };
 
@@ -350,33 +436,65 @@ export const Sidebar = ({
     e.preventDefault();
     e.stopPropagation();
     const x = Math.min(e.clientX, window.innerWidth - 200);
-    const y = Math.min(e.clientY, window.innerHeight - 220);
+    const y = Math.min(e.clientY, window.innerHeight - 230);
     setContextMenu({ x, y, targetNode });
   };
 
   const tree = buildTree(files);
 
-  const searchResults = searchTerm.trim()
-    ? files
-        .filter((f) => f.type !== 'folder')
-        .flatMap((file) => {
-          const q = searchTerm.toLowerCase();
-          const nameMatch = file.name.toLowerCase().includes(q);
-          const lines = (file.content || '').split('\n');
-          const matches: Array<{ file: FileItem; lineNum: number; preview: string }> = [];
+  const searchAnalysis = (() => {
+    const query = searchTerm;
+    if (!query) return { matches: [], fileCount: 0, regexError: '' };
 
-          lines.forEach((line, idx) => {
-            if (line.toLowerCase().includes(q) && matches.length < 3) {
-              matches.push({ file, lineNum: idx + 1, preview: line.trim() });
-            }
-          });
+    let regex: RegExp;
+    try {
+      const pattern = useRegex ? query : escapeRegExp(query);
+      const finalPattern = wholeWord ? `\\b${pattern}\\b` : pattern;
+      regex = new RegExp(finalPattern, matchCase ? 'g' : 'gi');
+    } catch {
+      return { matches: [], fileCount: 0, regexError: 'Invalid regular expression' };
+    }
 
-          if (matches.length === 0 && nameMatch) {
-            matches.push({ file, lineNum: 1, preview: 'Filename match' });
-          }
-          return matches;
-        })
-    : [];
+    const matches: Array<{ file: FileItem; lineNum: number; preview: string }> = [];
+    const matchedFileIds = new Set<string>();
+
+    for (const file of files) {
+      if (file.type === 'folder') continue;
+      const lines = (file.content || '').split('\n');
+      lines.forEach((line, idx) => {
+        regex.lastIndex = 0;
+        if (regex.test(line)) {
+          matchedFileIds.add(file.id);
+          matches.push({ file, lineNum: idx + 1, preview: line.trim() });
+        }
+      });
+    }
+
+    return { matches, fileCount: matchedFileIds.size, regexError: '' };
+  })();
+
+  const handleReplaceAll = async () => {
+    if (!isEditor || !searchTerm || searchAnalysis.regexError || searchAnalysis.matches.length === 0) return;
+
+    const pattern = useRegex ? searchTerm : escapeRegExp(searchTerm);
+    const finalPattern = wholeWord ? `\\b${pattern}\\b` : pattern;
+    const regex = new RegExp(finalPattern, matchCase ? 'g' : 'gi');
+
+    const updates: Array<{ id: string; content: string }> = [];
+    for (const file of files) {
+      if (file.type === 'folder') continue;
+      const current = file.content || '';
+      regex.lastIndex = 0;
+      if (regex.test(current)) {
+        regex.lastIndex = 0;
+        updates.push({ id: file.id, content: current.replace(regex, replaceTerm) });
+      }
+    }
+
+    if (updates.length > 0) {
+      await onBulkReplace(updates);
+    }
+  };
 
   const renderNode = (node: TreeNode) => {
     if (node.type === 'folder') {
@@ -401,7 +519,7 @@ export const Sidebar = ({
               padding: '0 6px 0 8px',
               fontSize: '13px',
               backgroundColor: isSelected ? 'var(--raised)' : 'transparent',
-              color: isSelected ? 'var(--text)' : 'var(--text)'
+              color: 'var(--text)'
             }}
           >
             <div style={{ display: 'flex', alignItems: 'center', gap: '6px', minWidth: 0, flex: 1 }}>
@@ -417,11 +535,17 @@ export const Sidebar = ({
                   type="text"
                   value={renamingValue}
                   onClick={(e) => e.stopPropagation()}
-                  onChange={(e) => setRenamingValue(e.target.value)}
+                  onChange={(e) => {
+                    setRenamingValue(e.target.value);
+                    setRenameError('');
+                  }}
                   onBlur={submitRename}
                   onKeyDown={(e) => {
                     if (e.key === 'Enter') submitRename();
-                    if (e.key === 'Escape') setRenamingId(null);
+                    if (e.key === 'Escape') {
+                      setRenamingId(null);
+                      setRenameError('');
+                    }
                   }}
                   className="cs-input"
                   style={{ flex: 1, minWidth: 0, height: '22px', padding: '0 6px', fontSize: '12px', fontFamily: 'monospace' }}
@@ -429,9 +553,9 @@ export const Sidebar = ({
               ) : (
                 <span
                   onDoubleClick={(e) => {
-                    if (node.file) {
+                    if (node.file && isEditor) {
                       e.stopPropagation();
-                      startRename(node.file.id, node.fullPath);
+                      startRename(node.file.id, node.fullPath, 'folder');
                     }
                   }}
                   style={{ whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis', fontWeight: 500 }}
@@ -441,43 +565,45 @@ export const Sidebar = ({
               )}
             </div>
 
-            <div className="cs-tree-actions" style={{ display: 'flex', alignItems: 'center', gap: '2px', flexShrink: 0 }}>
-              <button
-                onClick={(e) => {
-                  e.stopPropagation();
-                  startCreate('file', node.fullPath);
-                }}
-                title={`New file in ${node.name}`}
-                className="cs-btn-ghost"
-                style={{ width: '24px', height: '24px', padding: 0, color: 'var(--muted)' }}
-              >
-                <NewFileIcon />
-              </button>
-              <button
-                onClick={(e) => {
-                  e.stopPropagation();
-                  startCreate('folder', node.fullPath);
-                }}
-                title={`New folder in ${node.name}`}
-                className="cs-btn-ghost"
-                style={{ width: '24px', height: '24px', padding: 0, color: 'var(--muted)' }}
-              >
-                <NewFolderIcon />
-              </button>
-              {node.file && (
+            {isEditor && (
+              <div className="cs-tree-actions" style={{ display: 'flex', alignItems: 'center', gap: '2px', flexShrink: 0 }}>
                 <button
                   onClick={(e) => {
                     e.stopPropagation();
-                    onRequestDeleteItem(node.file!);
+                    startCreate('file', node.fullPath);
                   }}
-                  title="Delete folder"
-                  className="cs-btn-ghost cs-btn-danger"
+                  title={`New file in ${node.name}`}
+                  className="cs-btn-ghost"
                   style={{ width: '24px', height: '24px', padding: 0, color: 'var(--muted)' }}
                 >
-                  <TrashIcon />
+                  <NewFileIcon />
                 </button>
-              )}
-            </div>
+                <button
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    startCreate('folder', node.fullPath);
+                  }}
+                  title={`New folder in ${node.name}`}
+                  className="cs-btn-ghost"
+                  style={{ width: '24px', height: '24px', padding: 0, color: 'var(--muted)' }}
+                >
+                  <NewFolderIcon />
+                </button>
+                {node.file && (
+                  <button
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onRequestDeleteItem(node.file!);
+                    }}
+                    title="Delete folder"
+                    className="cs-btn-ghost cs-btn-danger"
+                    style={{ width: '24px', height: '24px', padding: 0, color: 'var(--muted)' }}
+                  >
+                    <TrashIcon />
+                  </button>
+                )}
+              </div>
+            )}
           </div>
 
           {!isCollapsed && node.children.length > 0 && (
@@ -536,11 +662,17 @@ export const Sidebar = ({
               type="text"
               value={renamingValue}
               onClick={(e) => e.stopPropagation()}
-              onChange={(e) => setRenamingValue(e.target.value)}
+              onChange={(e) => {
+                setRenamingValue(e.target.value);
+                setRenameError('');
+              }}
               onBlur={submitRename}
               onKeyDown={(e) => {
                 if (e.key === 'Enter') submitRename();
-                if (e.key === 'Escape') setRenamingId(null);
+                if (e.key === 'Escape') {
+                  setRenamingId(null);
+                  setRenameError('');
+                }
               }}
               className="cs-input"
               style={{ flex: 1, minWidth: 0, height: '22px', padding: '0 6px', fontSize: '12px', fontFamily: 'monospace' }}
@@ -548,8 +680,10 @@ export const Sidebar = ({
           ) : (
             <span
               onDoubleClick={(e) => {
-                e.stopPropagation();
-                startRename(file.id, file.name);
+                if (isEditor) {
+                  e.stopPropagation();
+                  startRename(file.id, file.name, 'file');
+                }
               }}
               style={{ whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}
             >
@@ -570,43 +704,45 @@ export const Sidebar = ({
           )}
         </div>
 
-        <div className="cs-tree-actions" style={{ display: 'flex', alignItems: 'center', gap: '2px', flexShrink: 0 }}>
-          <button
-            onClick={(e) => {
-              e.stopPropagation();
-              startRename(file.id, file.name);
-            }}
-            title="Rename file"
-            className="cs-btn-ghost"
-            style={{ width: '24px', height: '24px', padding: 0, color: 'var(--muted)' }}
-          >
-            <RenameIcon />
-          </button>
-          <button
-            onClick={(e) => {
-              e.stopPropagation();
-              onRequestDeleteItem(file);
-            }}
-            title="Delete file"
-            className="cs-btn-ghost cs-btn-danger"
-            style={{ width: '24px', height: '24px', padding: 0, color: 'var(--muted)' }}
-          >
-            <TrashIcon />
-          </button>
-        </div>
+        {isEditor && (
+          <div className="cs-tree-actions" style={{ display: 'flex', alignItems: 'center', gap: '2px', flexShrink: 0 }}>
+            <button
+              onClick={(e) => {
+                e.stopPropagation();
+                startRename(file.id, file.name, 'file');
+              }}
+              title="Rename file"
+              className="cs-btn-ghost"
+              style={{ width: '24px', height: '24px', padding: 0, color: 'var(--muted)' }}
+            >
+              <RenameIcon />
+            </button>
+            <button
+              onClick={(e) => {
+                e.stopPropagation();
+                onRequestDeleteItem(file);
+              }}
+              title="Delete file"
+              className="cs-btn-ghost cs-btn-danger"
+              style={{ width: '24px', height: '24px', padding: 0, color: 'var(--muted)' }}
+            >
+              <TrashIcon />
+            </button>
+          </div>
+        )}
       </div>
     );
   };
 
   const activityItems: Array<{ id: ActivityTab; label: string; icon: React.ReactNode }> = [
-    { id: 'explorer', label: 'Explorer', icon: <FilesActivityIcon /> },
+    { id: 'explorer', label: 'Explorer (Ctrl+B)', icon: <FilesActivityIcon /> },
     { id: 'search', label: 'Search in files', icon: <SearchActivityIcon /> },
     { id: 'git', label: 'Source Control (GitHub)', icon: <GitActivityIcon /> },
     { id: 'settings', label: 'Editor Settings', icon: <SettingsActivityIcon /> }
   ];
 
   return (
-    <div style={{ display: 'flex', height: '100%', flexShrink: 0, userSelect: 'none' }}>
+    <div data-tour="tour-explorer" style={{ display: 'flex', height: '100%', flexShrink: 0, userSelect: 'none' }}>
       <div style={{
         width: '48px',
         minWidth: '48px',
@@ -660,8 +796,8 @@ export const Sidebar = ({
 
       {panelOpen && (
         <aside style={{
-          width: '252px',
-          minWidth: '252px',
+          width: '260px',
+          minWidth: '260px',
           backgroundColor: 'var(--surface)',
           borderRight: '1px solid var(--border)',
           display: 'flex',
@@ -685,24 +821,26 @@ export const Sidebar = ({
                 textTransform: 'uppercase'
               }}>
                 <span>Explorer</span>
-                <div style={{ display: 'flex', alignItems: 'center', gap: '2px' }}>
-                  <button
-                    onClick={() => startCreate('file')}
-                    title={selectedFolder ? `New File in ${selectedFolder}` : 'New File'}
-                    className="cs-btn-ghost"
-                    style={{ width: '32px', height: '32px', padding: 0 }}
-                  >
-                    <NewFileIcon />
-                  </button>
-                  <button
-                    onClick={() => startCreate('folder')}
-                    title={selectedFolder ? `New Folder in ${selectedFolder}` : 'New Folder'}
-                    className="cs-btn-ghost"
-                    style={{ width: '32px', height: '32px', padding: 0 }}
-                  >
-                    <NewFolderIcon />
-                  </button>
-                </div>
+                {isEditor && (
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '2px' }}>
+                    <button
+                      onClick={() => startCreate('file')}
+                      title={selectedFolder ? `New File in ${selectedFolder}` : 'New File'}
+                      className="cs-btn-ghost"
+                      style={{ width: '32px', height: '32px', padding: 0 }}
+                    >
+                      <NewFileIcon />
+                    </button>
+                    <button
+                      onClick={() => startCreate('folder')}
+                      title={selectedFolder ? `New Folder in ${selectedFolder}` : 'New Folder'}
+                      className="cs-btn-ghost"
+                      style={{ width: '32px', height: '32px', padding: 0 }}
+                    >
+                      <NewFolderIcon />
+                    </button>
+                  </div>
+                )}
               </div>
 
               {creatingType && (
@@ -715,24 +853,37 @@ export const Sidebar = ({
                     type="text"
                     placeholder={creatingType === 'folder' ? 'folder-name' : 'file.js'}
                     value={newName}
-                    onChange={(e) => setNewName(e.target.value)}
+                    onChange={(e) => {
+                      setNewName(e.target.value);
+                      setCreateError('');
+                    }}
                     onKeyDown={(e) => {
                       if (e.key === 'Enter') handleSubmitCreate();
                       if (e.key === 'Escape') {
                         setCreatingType(null);
                         setParentFolder('');
+                        setCreateError('');
                       }
                     }}
                     className="cs-input"
-                    style={{ width: '100%', height: '32px', padding: '0 8px', fontSize: '12.5px', fontFamily: 'monospace' }}
+                    style={{
+                      width: '100%',
+                      height: '32px',
+                      padding: '0 8px',
+                      fontSize: '12.5px',
+                      fontFamily: 'monospace',
+                      borderColor: (liveCreateDupError || createError) ? 'var(--danger)' : undefined
+                    }}
                   />
-                  {createError && (
-                    <div style={{ fontSize: '11.5px', color: 'var(--danger)' }}>{createError}</div>
+                  {(liveCreateDupError || createError) && (
+                    <div style={{ fontSize: '11.5px', color: 'var(--danger)' }}>
+                      {liveCreateDupError || createError}
+                    </div>
                   )}
                   <div style={{ display: 'flex', gap: '6px' }}>
                     <button
                       onClick={handleSubmitCreate}
-                      disabled={!newName.trim()}
+                      disabled={!liveCreatePath || Boolean(liveCreateDupError)}
                       className="cs-btn-primary"
                       style={{ flex: 1, height: '28px', fontSize: '12px' }}
                     >
@@ -742,6 +893,7 @@ export const Sidebar = ({
                       onClick={() => {
                         setCreatingType(null);
                         setParentFolder('');
+                        setCreateError('');
                       }}
                       className="cs-btn-secondary"
                       style={{ height: '28px', padding: '0 10px', fontSize: '12px' }}
@@ -752,6 +904,12 @@ export const Sidebar = ({
                 </div>
               )}
 
+              {renameError && (
+                <div style={{ padding: '6px 10px', backgroundColor: 'var(--danger-soft)', borderBottom: '1px solid var(--border)', fontSize: '11.5px', color: 'var(--danger)' }}>
+                  {renameError}
+                </div>
+              )}
+
               <div
                 onClick={() => setSelectedFolder('')}
                 onContextMenu={(e) => openContextMenu(e, null)}
@@ -759,7 +917,7 @@ export const Sidebar = ({
               >
                 {tree.length === 0 && !creatingType ? (
                   <div style={{ padding: '24px 12px', textAlign: 'center', fontSize: '12.5px', color: 'var(--muted)', lineHeight: 1.5 }}>
-                    No files yet. Right-click or use the icons above to create a file or folder.
+                    No files yet.{isEditor ? ' Right-click or use the icons above to create a file or folder.' : ''}
                   </div>
                 ) : (
                   tree.map((node) => renderNode(node))
@@ -775,6 +933,7 @@ export const Sidebar = ({
                 minHeight: '38px',
                 display: 'flex',
                 alignItems: 'center',
+                justifyContent: 'space-between',
                 padding: '0 14px',
                 borderBottom: '1px solid var(--border)',
                 color: 'var(--muted)',
@@ -783,37 +942,123 @@ export const Sidebar = ({
                 letterSpacing: '0.6px',
                 textTransform: 'uppercase'
               }}>
-                Search
+                <span>Search</span>
+                {searchTerm && !searchAnalysis.regexError && (
+                  <span style={{ fontSize: '11px', fontWeight: 500, textTransform: 'none', letterSpacing: 0 }}>
+                    {searchAnalysis.matches.length} in {searchAnalysis.fileCount} files
+                  </span>
+                )}
               </div>
-              <div style={{ padding: '10px', borderBottom: '1px solid var(--border)' }}>
-                <input
-                  autoFocus
-                  type="text"
-                  placeholder="Search in files..."
-                  value={searchTerm}
-                  onChange={(e) => setSearchTerm(e.target.value)}
-                  className="cs-input"
-                  style={{ width: '100%', height: '34px', padding: '0 10px', fontSize: '13px' }}
-                />
-              </div>
-              <div style={{ flex: 1, overflowY: 'auto', padding: '8px', display: 'flex', flexDirection: 'column', gap: '4px' }}>
-                {!searchTerm.trim() ? (
-                  <div style={{ padding: '16px 8px', fontSize: '12.5px', color: 'var(--muted)' }}>
-                    Type to search file names and code contents.
+
+              <div style={{ padding: '10px', borderBottom: '1px solid var(--border)', display: 'flex', flexDirection: 'column', gap: '8px' }}>
+                <div style={{ display: 'flex', gap: '4px' }}>
+                  <input
+                    autoFocus
+                    type="text"
+                    placeholder="Search..."
+                    value={searchTerm}
+                    onChange={(e) => setSearchTerm(e.target.value)}
+                    className="cs-input"
+                    style={{ flex: 1, minWidth: 0, height: '32px', padding: '0 10px', fontSize: '12.5px' }}
+                  />
+                  <button
+                    onClick={() => setMatchCase(prev => !prev)}
+                    title="Match Case"
+                    style={{
+                      width: '28px',
+                      height: '32px',
+                      borderRadius: '5px',
+                      border: `1px solid ${matchCase ? 'var(--accent)' : 'var(--border)'}`,
+                      backgroundColor: matchCase ? 'var(--accent-soft)' : 'var(--bg)',
+                      color: matchCase ? 'var(--text)' : 'var(--muted)',
+                      fontSize: '11px',
+                      fontWeight: 600,
+                      cursor: 'pointer'
+                    }}
+                  >
+                    Aa
+                  </button>
+                  <button
+                    onClick={() => setWholeWord(prev => !prev)}
+                    title="Match Whole Word"
+                    style={{
+                      width: '28px',
+                      height: '32px',
+                      borderRadius: '5px',
+                      border: `1px solid ${wholeWord ? 'var(--accent)' : 'var(--border)'}`,
+                      backgroundColor: wholeWord ? 'var(--accent-soft)' : 'var(--bg)',
+                      color: wholeWord ? 'var(--text)' : 'var(--muted)',
+                      fontSize: '11px',
+                      fontWeight: 600,
+                      cursor: 'pointer'
+                    }}
+                  >
+                    ab
+                  </button>
+                  <button
+                    onClick={() => setUseRegex(prev => !prev)}
+                    title="Use Regular Expression"
+                    style={{
+                      width: '28px',
+                      height: '32px',
+                      borderRadius: '5px',
+                      border: `1px solid ${useRegex ? 'var(--accent)' : 'var(--border)'}`,
+                      backgroundColor: useRegex ? 'var(--accent-soft)' : 'var(--bg)',
+                      color: useRegex ? 'var(--text)' : 'var(--muted)',
+                      fontSize: '11px',
+                      fontWeight: 600,
+                      cursor: 'pointer'
+                    }}
+                  >
+                    .*
+                  </button>
+                </div>
+
+                {isEditor && (
+                  <div style={{ display: 'flex', gap: '6px' }}>
+                    <input
+                      type="text"
+                      placeholder="Replace across files..."
+                      value={replaceTerm}
+                      onChange={(e) => setReplaceTerm(e.target.value)}
+                      className="cs-input"
+                      style={{ flex: 1, minWidth: 0, height: '32px', padding: '0 10px', fontSize: '12.5px' }}
+                    />
+                    <button
+                      onClick={handleReplaceAll}
+                      disabled={!searchTerm || Boolean(searchAnalysis.regexError) || searchAnalysis.matches.length === 0}
+                      title="Replace all occurrences"
+                      className="cs-btn-secondary"
+                      style={{ height: '32px', padding: '0 10px', fontSize: '11.5px', flexShrink: 0 }}
+                    >
+                      Replace
+                    </button>
                   </div>
-                ) : searchResults.length === 0 ? (
+                )}
+
+                {searchAnalysis.regexError && (
+                  <div style={{ fontSize: '11.5px', color: 'var(--danger)' }}>{searchAnalysis.regexError}</div>
+                )}
+              </div>
+
+              <div style={{ flex: 1, overflowY: 'auto', padding: '8px', display: 'flex', flexDirection: 'column', gap: '4px' }}>
+                {!searchTerm ? (
                   <div style={{ padding: '16px 8px', fontSize: '12.5px', color: 'var(--muted)' }}>
-                    No matches found.
+                    Search across all files in this workspace.
+                  </div>
+                ) : searchAnalysis.matches.length === 0 && !searchAnalysis.regexError ? (
+                  <div style={{ padding: '16px 8px', fontSize: '12.5px', color: 'var(--muted)' }}>
+                    No results found.
                   </div>
                 ) : (
-                  searchResults.map((match, idx) => (
+                  searchAnalysis.matches.slice(0, 100).map((match, idx) => (
                     <button
                       key={`${match.file.id}-${match.lineNum}-${idx}`}
                       onClick={() => onSelectFile(match.file.id)}
                       className="cs-nav-item"
                       style={{
                         width: '100%',
-                        padding: '8px',
+                        padding: '7px 8px',
                         textAlign: 'left',
                         display: 'flex',
                         flexDirection: 'column',
@@ -845,7 +1090,8 @@ export const Sidebar = ({
                 minHeight: '38px',
                 display: 'flex',
                 alignItems: 'center',
-                padding: '0 14px',
+                justifyContent: 'space-between',
+                padding: '0 8px 0 14px',
                 borderBottom: '1px solid var(--border)',
                 color: 'var(--muted)',
                 fontSize: '11px',
@@ -853,36 +1099,168 @@ export const Sidebar = ({
                 letterSpacing: '0.6px',
                 textTransform: 'uppercase'
               }}>
-                Source Control
+                <span>Source Control</span>
+                {githubRepo && (
+                  <button
+                    onClick={onRefreshGitStatus}
+                    disabled={isLoadingGitStatus}
+                    title="Refresh git status"
+                    className="cs-btn-ghost"
+                    style={{ height: '26px', padding: '0 8px', fontSize: '11.5px' }}
+                  >
+                    {isLoadingGitStatus ? '...' : 'Refresh'}
+                  </button>
+                )}
               </div>
-              <div style={{ padding: '14px', display: 'flex', flexDirection: 'column', gap: '14px' }}>
-                {githubRepo ? (
+
+              <div style={{ flex: 1, overflowY: 'auto', padding: '12px', display: 'flex', flexDirection: 'column', gap: '14px' }}>
+                {!githubRepo ? (
+                  <div style={{ fontSize: '12.5px', color: 'var(--muted)', lineHeight: 1.5 }}>
+                    This workspace is not linked to a GitHub repository. Import a repo from the Dashboard to push and pull commits.
+                  </div>
+                ) : (
                   <>
-                    <div className="cs-card" style={{ padding: '12px', display: 'flex', flexDirection: 'column', gap: '6px' }}>
-                      <div style={{ fontSize: '12.5px', fontWeight: 600, color: 'var(--text)', fontFamily: 'monospace' }}>
-                        {githubRepo}
+                    <div className="cs-card" style={{ padding: '10px 12px', display: 'flex', flexDirection: 'column', gap: '6px' }}>
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '6px' }}>
+                        <span style={{ fontSize: '12px', fontWeight: 600, color: 'var(--text)', fontFamily: 'monospace', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                          {githubRepo}
+                        </span>
+                        <a
+                          href={`https://github.com/${githubRepo}/tree/${encodeURIComponent(githubBranch || 'main')}`}
+                          target="_blank"
+                          rel="noreferrer"
+                          style={{ fontSize: '11px', color: 'var(--accent)', textDecoration: 'none', flexShrink: 0 }}
+                        >
+                          Open ↗
+                        </a>
                       </div>
                       <div style={{ fontSize: '12px', color: 'var(--muted)' }}>
                         Branch: <span style={{ color: 'var(--text)', fontFamily: 'monospace' }}>{githubBranch || 'main'}</span>
                       </div>
-                      <div style={{ fontSize: '12px', color: 'var(--muted)' }}>
-                        Tracked files: {files.filter((f) => f.type !== 'folder').length}
-                      </div>
                     </div>
-                    {onOpenPushModal && (
-                      <button
-                        onClick={onOpenPushModal}
-                        className="cs-btn-primary"
-                        style={{ width: '100%', height: '36px', fontSize: '13px' }}
-                      >
-                        Commit & Push
-                      </button>
+
+                    {gitStatus?.remoteBehind && (
+                      <div style={{
+                        padding: '10px',
+                        borderRadius: '6px',
+                        backgroundColor: 'rgba(251, 191, 36, 0.1)',
+                        border: '1px solid rgba(251, 191, 36, 0.35)',
+                        display: 'flex',
+                        flexDirection: 'column',
+                        gap: '8px',
+                        fontSize: '12px',
+                        color: 'var(--warning)'
+                      }}>
+                        <span>Remote branch has newer commits.</span>
+                        {isEditor && (
+                          <button
+                            onClick={onPullGithub}
+                            disabled={isPullingGithub}
+                            className="cs-btn-secondary"
+                            style={{ height: '30px', fontSize: '12px' }}
+                          >
+                            {isPullingGithub ? 'Pulling...' : 'Pull latest'}
+                          </button>
+                        )}
+                      </div>
+                    )}
+
+                    {isEditor && (
+                      <div style={{ display: 'flex', gap: '8px' }}>
+                        {onOpenPushModal && (
+                          <button
+                            onClick={onOpenPushModal}
+                            className="cs-btn-primary"
+                            style={{ flex: 1, height: '34px', fontSize: '12.5px' }}
+                          >
+                            Push{gitStatus && gitStatus.changedCount > 0 ? ` (${gitStatus.changedCount})` : ''}
+                          </button>
+                        )}
+                        <button
+                          onClick={onPullGithub}
+                          disabled={isPullingGithub}
+                          className="cs-btn-secondary"
+                          style={{ height: '34px', padding: '0 12px', fontSize: '12.5px' }}
+                        >
+                          {isPullingGithub ? '...' : 'Pull'}
+                        </button>
+                      </div>
+                    )}
+
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
+                      <div style={{ fontSize: '11px', fontWeight: 600, color: 'var(--muted)', letterSpacing: '0.5px', textTransform: 'uppercase' }}>
+                        Changes ({gitStatus?.changedCount || 0})
+                      </div>
+                      {isLoadingGitStatus ? (
+                        <div className="cs-skeleton" style={{ height: '48px', width: '100%' }} />
+                      ) : !gitStatus || gitStatus.changedFiles.length === 0 ? (
+                        <div style={{ fontSize: '12px', color: 'var(--muted)' }}>Working tree clean</div>
+                      ) : (
+                        <div style={{ display: 'flex', flexDirection: 'column', gap: '3px' }}>
+                          {gitStatus.changedFiles.map((cf) => {
+                            const matched = files.find((f) => f.name === cf.path);
+                            return (
+                              <button
+                                key={cf.path}
+                                onClick={() => {
+                                  if (matched) onSelectFile(matched.id);
+                                }}
+                                className="cs-nav-item"
+                                style={{
+                                  width: '100%',
+                                  padding: '5px 8px',
+                                  display: 'flex',
+                                  alignItems: 'center',
+                                  justifyContent: 'space-between',
+                                  gap: '8px',
+                                  fontSize: '12px',
+                                  fontFamily: 'monospace'
+                                }}
+                              >
+                                <span style={{ whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis', color: 'var(--text)' }}>
+                                  {cf.path}
+                                </span>
+                                <span style={{
+                                  fontWeight: 700,
+                                  color: cf.status === 'added' ? 'var(--success)' : 'var(--warning)',
+                                  flexShrink: 0
+                                }}>
+                                  {cf.status === 'added' ? 'A' : 'M'}
+                                </span>
+                              </button>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </div>
+
+                    {gitStatus && gitStatus.commits.length > 0 && (
+                      <div style={{ display: 'flex', flexDirection: 'column', gap: '6px', paddingTop: '8px', borderTop: '1px solid var(--border)' }}>
+                        <div style={{ fontSize: '11px', fontWeight: 600, color: 'var(--muted)', letterSpacing: '0.5px', textTransform: 'uppercase' }}>
+                          Recent commits
+                        </div>
+                        <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
+                          {gitStatus.commits.map((c) => (
+                            <a
+                              key={c.sha}
+                              href={c.url}
+                              target="_blank"
+                              rel="noreferrer"
+                              className="cs-nav-item"
+                              style={{ padding: '6px 8px', textDecoration: 'none', display: 'flex', flexDirection: 'column', gap: '2px' }}
+                            >
+                              <div style={{ fontSize: '12px', color: 'var(--text)', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                                {c.message}
+                              </div>
+                              <div style={{ fontSize: '11px', color: 'var(--muted)', fontFamily: 'monospace' }}>
+                                {c.sha} · {c.author}
+                              </div>
+                            </a>
+                          ))}
+                        </div>
+                      </div>
                     )}
                   </>
-                ) : (
-                  <div style={{ fontSize: '12.5px', color: 'var(--muted)', lineHeight: 1.5 }}>
-                    This workspace was created as a blank room and is not linked to a GitHub repository.
-                  </div>
                 )}
               </div>
             </div>
@@ -923,6 +1301,22 @@ export const Sidebar = ({
                   </select>
                 </div>
 
+                <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
+                  <label htmlFor="editor-tab-size" style={{ fontSize: '12.5px', fontWeight: 500, color: 'var(--text)' }}>
+                    Tab size
+                  </label>
+                  <select
+                    id="editor-tab-size"
+                    value={editorSettings.tabSize}
+                    onChange={(e) => onChangeEditorSettings({ ...editorSettings, tabSize: Number(e.target.value) })}
+                    className="cs-input"
+                    style={{ height: '36px', padding: '0 10px', fontSize: '13px', backgroundColor: 'var(--bg)' }}
+                  >
+                    <option value={2}>2 spaces</option>
+                    <option value={4}>4 spaces</option>
+                  </select>
+                </div>
+
                 <label style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', cursor: 'pointer', fontSize: '13px', color: 'var(--text)' }}>
                   <span>Word wrap</span>
                   <input
@@ -940,6 +1334,14 @@ export const Sidebar = ({
                     onChange={(e) => onChangeEditorSettings({ ...editorSettings, lineNumbers: e.target.checked })}
                   />
                 </label>
+
+                <button
+                  onClick={onOpenShortcuts}
+                  className="cs-btn-secondary"
+                  style={{ height: '34px', fontSize: '12.5px', marginTop: '4px' }}
+                >
+                  Keyboard shortcuts (?)
+                </button>
               </div>
             </div>
           )}
@@ -962,77 +1364,96 @@ export const Sidebar = ({
             zIndex: 1400
           }}
         >
-          <button
-            onClick={() => {
-              const target = contextMenu.targetNode;
-              const folderPath = target?.type === 'folder'
-                ? target.fullPath
-                : target?.fullPath.includes('/')
-                  ? target.fullPath.split('/').slice(0, -1).join('/')
-                  : '';
-              setContextMenu(null);
-              startCreate('file', folderPath);
-            }}
-            className="cs-nav-item"
-            style={{ width: '100%', padding: '7px 10px', fontSize: '12.5px', textAlign: 'left' }}
-          >
-            New File
-          </button>
-          <button
-            onClick={() => {
-              const target = contextMenu.targetNode;
-              const folderPath = target?.type === 'folder'
-                ? target.fullPath
-                : target?.fullPath.includes('/')
-                  ? target.fullPath.split('/').slice(0, -1).join('/')
-                  : '';
-              setContextMenu(null);
-              startCreate('folder', folderPath);
-            }}
-            className="cs-nav-item"
-            style={{ width: '100%', padding: '7px 10px', fontSize: '12.5px', textAlign: 'left' }}
-          >
-            New Folder
-          </button>
-
-          {contextMenu.targetNode?.file && (
+          {isEditor && (
             <>
-              <div style={{ height: '1px', backgroundColor: 'var(--border)', margin: '4px 0' }} />
               <button
                 onClick={() => {
-                  const node = contextMenu.targetNode!;
+                  const target = contextMenu.targetNode;
+                  const folderPath = target?.type === 'folder'
+                    ? target.fullPath
+                    : target?.fullPath.includes('/')
+                      ? target.fullPath.split('/').slice(0, -1).join('/')
+                      : '';
                   setContextMenu(null);
-                  startRename(node.file!.id, node.fullPath);
+                  startCreate('file', folderPath);
                 }}
                 className="cs-nav-item"
                 style={{ width: '100%', padding: '7px 10px', fontSize: '12.5px', textAlign: 'left' }}
               >
-                Rename
+                New File
               </button>
-              {contextMenu.targetNode.type === 'file' && (
-                <button
-                  onClick={() => {
-                    const file = contextMenu.targetNode!.file!;
-                    setContextMenu(null);
-                    onDuplicateItem(file);
-                  }}
-                  className="cs-nav-item"
-                  style={{ width: '100%', padding: '7px 10px', fontSize: '12.5px', textAlign: 'left' }}
-                >
-                  Duplicate
-                </button>
-              )}
               <button
                 onClick={() => {
-                  const file = contextMenu.targetNode!.file!;
+                  const target = contextMenu.targetNode;
+                  const folderPath = target?.type === 'folder'
+                    ? target.fullPath
+                    : target?.fullPath.includes('/')
+                      ? target.fullPath.split('/').slice(0, -1).join('/')
+                      : '';
                   setContextMenu(null);
-                  onRequestDeleteItem(file);
+                  startCreate('folder', folderPath);
                 }}
-                className="cs-nav-item cs-btn-danger"
-                style={{ width: '100%', padding: '7px 10px', fontSize: '12.5px', textAlign: 'left', color: 'var(--danger)' }}
+                className="cs-nav-item"
+                style={{ width: '100%', padding: '7px 10px', fontSize: '12.5px', textAlign: 'left' }}
               >
-                Delete
+                New Folder
               </button>
+            </>
+          )}
+
+          {contextMenu.targetNode?.file && (
+            <>
+              {isEditor && <div style={{ height: '1px', backgroundColor: 'var(--border)', margin: '4px 0' }} />}
+              <button
+                onClick={() => {
+                  const path = contextMenu.targetNode!.fullPath;
+                  setContextMenu(null);
+                  navigator.clipboard.writeText(path);
+                }}
+                className="cs-nav-item"
+                style={{ width: '100%', padding: '7px 10px', fontSize: '12.5px', textAlign: 'left' }}
+              >
+                Copy Path
+              </button>
+              {isEditor && (
+                <>
+                  <button
+                    onClick={() => {
+                      const node = contextMenu.targetNode!;
+                      setContextMenu(null);
+                      startRename(node.file!.id, node.fullPath, node.type);
+                    }}
+                    className="cs-nav-item"
+                    style={{ width: '100%', padding: '7px 10px', fontSize: '12.5px', textAlign: 'left' }}
+                  >
+                    Rename
+                  </button>
+                  {contextMenu.targetNode.type === 'file' && (
+                    <button
+                      onClick={() => {
+                        const file = contextMenu.targetNode!.file!;
+                        setContextMenu(null);
+                        onDuplicateItem(file);
+                      }}
+                      className="cs-nav-item"
+                      style={{ width: '100%', padding: '7px 10px', fontSize: '12.5px', textAlign: 'left' }}
+                    >
+                      Duplicate
+                    </button>
+                  )}
+                  <button
+                    onClick={() => {
+                      const file = contextMenu.targetNode!.file!;
+                      setContextMenu(null);
+                      onRequestDeleteItem(file);
+                    }}
+                    className="cs-nav-item cs-btn-danger"
+                    style={{ width: '100%', padding: '7px 10px', fontSize: '12.5px', textAlign: 'left', color: 'var(--danger)' }}
+                  >
+                    Delete
+                  </button>
+                </>
+              )}
             </>
           )}
         </div>

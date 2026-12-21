@@ -1,5 +1,6 @@
-import React from 'react';
-import CodeMirror, { EditorView } from '@uiw/react-codemirror';
+import React, { useEffect, useMemo, useRef } from 'react';
+import CodeMirror, { EditorView, Decoration, StateEffect, StateField } from '@uiw/react-codemirror';
+import type { DecorationSet, Extension } from '@uiw/react-codemirror';
 import { javascript } from '@codemirror/lang-javascript';
 import { python } from '@codemirror/lang-python';
 import { html } from '@codemirror/lang-html';
@@ -11,23 +12,57 @@ interface EditorProps {
   language: string;
   code: string;
   fontSize?: number;
+  tabSize?: number;
   wordWrap?: boolean;
   lineNumbers?: boolean;
+  readOnly?: boolean;
+  highlightLine?: number | null;
+  jumpRequest?: { line: number; nonce: number } | null;
   onCodeChange: (newCode: string) => void;
   onCursorChange?: (pos: { line: number; col: number }) => void;
 }
+
+const setSpeakerLineEffect = StateEffect.define<number | null>();
+
+const speakerLineField = StateField.define<DecorationSet>({
+  create() {
+    return Decoration.none;
+  },
+  update(decorations, tr) {
+    for (const effect of tr.effects) {
+      if (effect.is(setSpeakerLineEffect)) {
+        const lineNum = effect.value;
+        if (!lineNum || lineNum < 1 || lineNum > tr.state.doc.lines) {
+          return Decoration.none;
+        }
+        const line = tr.state.doc.line(lineNum);
+        return Decoration.set([
+          Decoration.line({ class: 'cs-speaker-line' }).range(line.from)
+        ]);
+      }
+    }
+    return decorations.map(tr.changes);
+  },
+  provide: (f) => EditorView.decorations.from(f)
+});
 
 export const Editor: React.FC<EditorProps> = ({
   language,
   code,
   fontSize = 14,
+  tabSize = 2,
   wordWrap = false,
   lineNumbers = true,
+  readOnly = false,
+  highlightLine = null,
+  jumpRequest = null,
   onCodeChange,
   onCursorChange
 }) => {
-  const getExtensions = () => {
-    const exts = [];
+  const viewRef = useRef<EditorView | null>(null);
+
+  const extensions = useMemo(() => {
+    const exts: Extension[] = [speakerLineField];
     switch (language) {
       case 'python':
         exts.push(python());
@@ -58,7 +93,25 @@ export const Editor: React.FC<EditorProps> = ({
     }
 
     return exts;
-  };
+  }, [language, wordWrap]);
+
+  useEffect(() => {
+    const view = viewRef.current;
+    if (!view) return;
+    view.dispatch({
+      effects: setSpeakerLineEffect.of(highlightLine ?? null)
+    });
+  }, [highlightLine, code]);
+
+  useEffect(() => {
+    const view = viewRef.current;
+    if (!view || !jumpRequest) return;
+    const clampedLine = Math.max(1, Math.min(jumpRequest.line, view.state.doc.lines));
+    const lineInfo = view.state.doc.line(clampedLine);
+    view.dispatch({
+      effects: EditorView.scrollIntoView(lineInfo.from, { y: 'center' })
+    });
+  }, [jumpRequest]);
 
   return (
     <div style={{
@@ -72,11 +125,17 @@ export const Editor: React.FC<EditorProps> = ({
         <CodeMirror
           value={code}
           height="100%"
+          readOnly={readOnly}
           style={{ height: '100%', fontSize: `${fontSize}px` }}
           theme={oneDark}
-          basicSetup={{ lineNumbers }}
-          extensions={getExtensions()}
-          onChange={(val) => onCodeChange(val)}
+          basicSetup={{ lineNumbers, tabSize }}
+          extensions={extensions}
+          onCreateEditor={(view) => {
+            viewRef.current = view;
+          }}
+          onChange={(val) => {
+            if (!readOnly) onCodeChange(val);
+          }}
           onUpdate={(vu) => {
             if (vu.selectionSet || vu.docChanged) {
               const pos = vu.state.selection.main.head;

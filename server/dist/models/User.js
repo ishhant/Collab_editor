@@ -11,6 +11,10 @@ const userSchema = new mongoose_1.default.Schema({
     email: { type: String, required: true, unique: true },
     picture: { type: String, default: '' },
     githubUsername: { type: String, default: '' },
-    githubAccessToken: { type: String, default: '' }
+    githubAccessToken: { type: String, default: '' },
+    referralCode: { type: String, unique: true, sparse: true },
+    referredBy: { type: mongoose_1.default.Schema.Types.ObjectId, ref: 'User', default: null },
+    referralBonusWorkspaces: { type: Number, default: 0 },
+    hasCompletedTour: { type: Boolean, default: false }
 }, { timestamps: true });
 exports.UserModel = mongoose_1.default.model('User', userSchema);

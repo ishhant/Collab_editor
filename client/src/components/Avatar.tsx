@@ -6,6 +6,7 @@ interface AvatarProps {
   size?: number;
   ringColor?: string;
   showStatusDot?: boolean;
+  isSpeaking?: boolean;
   title?: string;
 }
 
@@ -15,6 +16,7 @@ export const Avatar = ({
   size = 28,
   ringColor,
   showStatusDot = false,
+  isSpeaking = false,
   title
 }: AvatarProps) => {
   const [imgFailed, setImgFailed] = useState(false);
@@ -31,6 +33,7 @@ export const Avatar = ({
   return (
     <div
       title={title || name}
+      className={isSpeaking ? 'cs-avatar-speaking' : undefined}
       style={{
         position: 'relative',
         width: `${size}px`,
@@ -52,7 +55,7 @@ export const Avatar = ({
             height: `${size}px`,
             borderRadius: '50%',
             objectFit: 'cover',
-            border: ringColor ? `2px solid ${ringColor}` : '1px solid var(--border)',
+            border: isSpeaking ? '2px solid var(--success)' : (ringColor ? `2px solid ${ringColor}` : '1px solid var(--border)'),
             backgroundColor: 'var(--accent)'
           }}
         />
@@ -68,7 +71,7 @@ export const Avatar = ({
           justifyContent: 'center',
           fontSize: `${Math.max(10, Math.round(size * 0.38))}px`,
           fontWeight: 600,
-          border: ringColor ? `2px solid ${ringColor}` : '1px solid var(--border)',
+          border: isSpeaking ? '2px solid var(--success)' : (ringColor ? `2px solid ${ringColor}` : '1px solid var(--border)'),
           letterSpacing: '0.3px',
           userSelect: 'none'
         }}>
