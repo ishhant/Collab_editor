@@ -10,6 +10,16 @@ interface AvatarProps {
   title?: string;
 }
 
+const AVATAR_PALETTE = ['#4F46E5', '#6366F1', '#7C3AED', '#0284C7', '#059669'];
+
+const getAvatarColor = (seed: string) => {
+  let hash = 0;
+  for (let i = 0; i < seed.length; i++) {
+    hash = (hash * 31 + seed.charCodeAt(i)) | 0;
+  }
+  return AVATAR_PALETTE[Math.abs(hash) % AVATAR_PALETTE.length];
+};
+
 export const Avatar = ({
   name,
   picture,
@@ -20,6 +30,7 @@ export const Avatar = ({
   title
 }: AvatarProps) => {
   const [imgFailed, setImgFailed] = useState(false);
+  const avatarBg = getAvatarColor(name || 'User');
 
   const initials = name
     .trim()
@@ -56,7 +67,7 @@ export const Avatar = ({
             borderRadius: '50%',
             objectFit: 'cover',
             border: isSpeaking ? '2px solid var(--success)' : (ringColor ? `2px solid ${ringColor}` : '1px solid var(--border)'),
-            backgroundColor: 'var(--accent)'
+            backgroundColor: avatarBg
           }}
         />
       ) : (
@@ -64,7 +75,7 @@ export const Avatar = ({
           width: `${size}px`,
           height: `${size}px`,
           borderRadius: '50%',
-          backgroundColor: 'var(--accent)',
+          backgroundColor: avatarBg,
           color: '#FFFFFF',
           display: 'flex',
           alignItems: 'center',
@@ -82,13 +93,13 @@ export const Avatar = ({
       {showStatusDot && (
         <span style={{
           position: 'absolute',
-          right: '-1px',
-          bottom: '-1px',
-          width: '8px',
-          height: '8px',
+          right: '0px',
+          bottom: '0px',
+          width: size <= 24 ? '7px' : '8px',
+          height: size <= 24 ? '7px' : '8px',
           borderRadius: '50%',
           backgroundColor: 'var(--success)',
-          border: '2px solid var(--surface)'
+          border: '1.5px solid var(--surface)'
         }} />
       )}
     </div>

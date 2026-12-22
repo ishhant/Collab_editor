@@ -15,6 +15,7 @@ interface EditorProps {
   tabSize?: number;
   wordWrap?: boolean;
   lineNumbers?: boolean;
+  theme?: 'obsidian' | 'midnight' | 'contrast';
   readOnly?: boolean;
   highlightLine?: number | null;
   jumpRequest?: { line: number; nonce: number } | null;
@@ -53,6 +54,7 @@ export const Editor: React.FC<EditorProps> = ({
   tabSize = 2,
   wordWrap = false,
   lineNumbers = true,
+  theme = 'obsidian',
   readOnly = false,
   highlightLine = null,
   jumpRequest = null,
@@ -63,6 +65,14 @@ export const Editor: React.FC<EditorProps> = ({
 
   const extensions = useMemo(() => {
     const exts: Extension[] = [speakerLineField];
+    const themeBg = theme === 'midnight' ? '#0D1117' : theme === 'contrast' ? '#07090C' : '#0B0D10';
+    const activeBg = theme === 'midnight' ? '#161B22' : theme === 'contrast' ? '#141923' : '#1A1F2A';
+    exts.push(EditorView.theme({
+      '&': { backgroundColor: themeBg },
+      '.cm-gutters': { backgroundColor: themeBg },
+      '.cm-activeLine': { backgroundColor: activeBg },
+      '.cm-activeLineGutter': { backgroundColor: activeBg }
+    }));
     switch (language) {
       case 'python':
         exts.push(python());
@@ -93,7 +103,7 @@ export const Editor: React.FC<EditorProps> = ({
     }
 
     return exts;
-  }, [language, wordWrap]);
+  }, [language, wordWrap, theme]);
 
   useEffect(() => {
     const view = viewRef.current;

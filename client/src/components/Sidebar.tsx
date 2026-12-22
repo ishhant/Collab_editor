@@ -13,6 +13,7 @@ export interface EditorSettings {
   tabSize: number;
   wordWrap: boolean;
   lineNumbers: boolean;
+  theme?: 'obsidian' | 'midnight' | 'contrast';
 }
 
 export interface GitChangedFile {
@@ -52,10 +53,15 @@ interface SidebarProps {
   onTogglePanel: (next?: boolean) => void;
   githubRepo?: string;
   githubBranch?: string;
+  githubBranches?: string[];
+  gitAuthExpired?: boolean;
+  onReconnectGithub?: () => void;
+  requestedTab?: { tab: ActivityTab; nonce: number } | null;
   gitStatus: GitStatusData | null;
   isLoadingGitStatus: boolean;
   onRefreshGitStatus: () => void;
   onPullGithub: () => void;
+  onSwitchBranch?: (branch: string) => void;
   isPullingGithub: boolean;
   editorSettings: EditorSettings;
   onChangeEditorSettings: (next: EditorSettings) => void;
@@ -114,7 +120,7 @@ const SettingsActivityIcon = () => (
 );
 
 const NewFileIcon = () => (
-  <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round">
+  <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.45" strokeLinecap="round" strokeLinejoin="round">
     <path d="M9.5 1.5H4a1 1 0 0 0-1 1v11a1 1 0 0 0 1 1h8a1 1 0 0 0 1-1V5L9.5 1.5Z" />
     <path d="M9.5 1.5V5H13" />
     <path d="M8 7.5v4" />
@@ -123,7 +129,7 @@ const NewFileIcon = () => (
 );
 
 const NewFolderIcon = () => (
-  <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round">
+  <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.45" strokeLinecap="round" strokeLinejoin="round">
     <path d="M2 3.5a1 1 0 0 1 1-1h3.2l1.3 1.5H13a1 1 0 0 1 1 1v7.5a1 1 0 0 1-1 1H3a1 1 0 0 1-1-1V3.5Z" />
     <path d="M8 7v3.5" />
     <path d="M6.25 8.75h3.5" />
@@ -131,7 +137,7 @@ const NewFolderIcon = () => (
 );
 
 const FolderIcon = ({ open }: { open: boolean }) => (
-  <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.35" strokeLinecap="round" strokeLinejoin="round">
+  <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.45" strokeLinecap="round" strokeLinejoin="round">
     {open ? (
       <path d="M2 4a1 1 0 0 1 1-1h3.1l1.2 1.4H13a1 1 0 0 1 1 1V7H4.2L2.3 12.5A1 1 0 0 1 2 11.8V4Zm2.2 3h9.8l-1.5 5.3a1 1 0 0 1-.96.7H2.8L4.2 7Z" />
     ) : (
@@ -141,34 +147,40 @@ const FolderIcon = ({ open }: { open: boolean }) => (
 );
 
 const RenameIcon = () => (
-  <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round">
+  <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.45" strokeLinecap="round" strokeLinejoin="round">
     <path d="M11.5 2.5a1.4 1.4 0 0 1 2 2L5.5 12.5 2.5 13.5l1-3 8-8Z" />
   </svg>
 );
 
 const TrashIcon = () => (
-  <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round">
+  <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.45" strokeLinecap="round" strokeLinejoin="round">
     <path d="M3 4.5h10" />
     <path d="M6 4.5V3a1 1 0 0 1 1-1h2a1 1 0 0 1 1 1v1.5" />
     <path d="M4.5 4.5l.7 8.5a1 1 0 0 0 1 .9h3.6a1 1 0 0 0 1-.9l.7-8.5" />
   </svg>
 );
 
-const getFileBadge = (fileName: string, lang: string) => {
+const getFileColor = (fileName: string, lang: string) => {
   const lower = fileName.toLowerCase();
   const ext = lower.split('.').pop() || '';
-  if (lower.endsWith('.env') || lower.startsWith('.env')) return { label: 'ENV', color: '#FBBF24' };
-  if (ext === 'jsx') return { label: 'JSX', color: '#38BDF8' };
-  if (ext === 'tsx') return { label: 'TSX', color: '#38BDF8' };
-  if (ext === 'ts') return { label: 'TS', color: '#38BDF8' };
-  if (ext === 'js' || lang === 'javascript') return { label: 'JS', color: '#FACC15' };
-  if (ext === 'py' || lang === 'python') return { label: 'PY', color: '#60A5FA' };
-  if (ext === 'css' || ext === 'scss' || lang === 'css') return { label: 'CSS', color: '#C084FC' };
-  if (ext === 'html' || ext === 'htm' || lang === 'html') return { label: 'HTM', color: '#FB923C' };
-  if (ext === 'json' || lang === 'json') return { label: '{}', color: '#34D399' };
-  if (ext === 'md' || lang === 'markdown') return { label: 'MD', color: '#98A2B5' };
-  return { label: 'TXT', color: '#98A2B5' };
+  if (lower.endsWith('.env') || lower.startsWith('.env')) return '#FBBF24';
+  if (ext === 'jsx' || ext === 'tsx' || ext === 'ts') return '#38BDF8';
+  if (ext === 'js' || lang === 'javascript') return '#FACC15';
+  if (ext === 'py' || lang === 'python') return '#60A5FA';
+  if (ext === 'css' || ext === 'scss' || lang === 'css') return '#C084FC';
+  if (ext === 'html' || ext === 'htm' || lang === 'html') return '#FB923C';
+  if (ext === 'json' || lang === 'json') return '#34D399';
+  return '#A3AEC2';
 };
+
+const FileTypeIcon = ({ color }: { color: string }) => (
+  <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke={color} strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round" style={{ flexShrink: 0 }}>
+    <path d="M9.5 1.5H4a1 1 0 0 0-1 1v11a1 1 0 0 0 1 1h8a1 1 0 0 0 1-1V5L9.5 1.5Z" />
+    <path d="M9.5 1.5V5H13" />
+    <path d="M5.5 8.5h5" />
+    <path d="M5.5 11h3.5" />
+  </svg>
+);
 
 const escapeRegExp = (str: string) => str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
@@ -267,10 +279,15 @@ export const Sidebar = ({
   onTogglePanel,
   githubRepo = '',
   githubBranch = '',
+  githubBranches = [],
+  gitAuthExpired = false,
+  onReconnectGithub,
+  requestedTab = null,
   gitStatus,
   isLoadingGitStatus,
   onRefreshGitStatus,
   onPullGithub,
+  onSwitchBranch,
   isPullingGithub,
   editorSettings,
   onChangeEditorSettings,
@@ -305,6 +322,16 @@ export const Sidebar = ({
   const [matchCase, setMatchCase] = useState(false);
   const [wholeWord, setWholeWord] = useState(false);
   const [useRegex, setUseRegex] = useState(false);
+
+  useEffect(() => {
+    if (requestedTab) {
+      setActiveTab(requestedTab.tab);
+      onTogglePanel(true);
+      if (requestedTab.tab === 'git' && githubRepo) {
+        onRefreshGitStatus();
+      }
+    }
+  }, [requestedTab]);
 
   const contextMenuRef = useRef<HTMLDivElement | null>(null);
   const isEditor = userRole === 'editor';
@@ -617,7 +644,7 @@ export const Sidebar = ({
 
     const file = node.file!;
     const isActive = file.id === activeFileId;
-    const badge = getFileBadge(file.name, file.language);
+    const fileColor = getFileColor(file.name, file.language);
     const fileTypers = typingByFile[file.id] || [];
 
     return (
@@ -645,17 +672,7 @@ export const Sidebar = ({
         }}
       >
         <div style={{ display: 'flex', alignItems: 'center', gap: '8px', minWidth: 0, flex: 1 }}>
-          <span style={{
-            fontSize: '9px',
-            fontWeight: 700,
-            color: badge.color,
-            width: '22px',
-            textAlign: 'center',
-            flexShrink: 0,
-            fontFamily: 'monospace'
-          }}>
-            {badge.label}
-          </span>
+          <FileTypeIcon color={fileColor} />
           {renamingId === file.id ? (
             <input
               autoFocus
@@ -734,25 +751,25 @@ export const Sidebar = ({
     );
   };
 
-  const activityItems: Array<{ id: ActivityTab; label: string; icon: React.ReactNode }> = [
-    { id: 'explorer', label: 'Explorer (Ctrl+B)', icon: <FilesActivityIcon /> },
-    { id: 'search', label: 'Search in files', icon: <SearchActivityIcon /> },
-    { id: 'git', label: 'Source Control (GitHub)', icon: <GitActivityIcon /> },
-    { id: 'settings', label: 'Editor Settings', icon: <SettingsActivityIcon /> }
+  const activityItems: Array<{ id: ActivityTab; shortLabel: string; label: string; icon: React.ReactNode }> = [
+    { id: 'explorer', shortLabel: 'Files', label: 'Explorer (Ctrl+B)', icon: <FilesActivityIcon /> },
+    { id: 'search', shortLabel: 'Search', label: 'Search in files', icon: <SearchActivityIcon /> },
+    { id: 'git', shortLabel: 'Git', label: 'Source Control (GitHub)', icon: <GitActivityIcon /> },
+    { id: 'settings', shortLabel: 'Prefs', label: 'Editor Settings', icon: <SettingsActivityIcon /> }
   ];
 
   return (
     <div data-tour="tour-explorer" style={{ display: 'flex', height: '100%', flexShrink: 0, userSelect: 'none' }}>
       <div style={{
-        width: '48px',
-        minWidth: '48px',
+        width: '56px',
+        minWidth: '56px',
         backgroundColor: 'var(--surface)',
         borderRight: '1px solid var(--border)',
         display: 'flex',
         flexDirection: 'column',
         alignItems: 'center',
-        paddingTop: '8px',
-        gap: '6px'
+        paddingTop: '10px',
+        gap: '8px'
       }}>
         {activityItems.map((item) => {
           const active = panelOpen && activeTab === item.id;
@@ -764,15 +781,17 @@ export const Sidebar = ({
               aria-label={item.label}
               style={{
                 position: 'relative',
-                width: '36px',
-                height: '36px',
-                borderRadius: '6px',
+                width: '44px',
+                height: '44px',
+                borderRadius: '8px',
                 border: 'none',
                 backgroundColor: active ? 'var(--raised)' : 'transparent',
                 color: active ? 'var(--text)' : 'var(--muted)',
                 display: 'flex',
+                flexDirection: 'column',
                 alignItems: 'center',
                 justifyContent: 'center',
+                gap: '2px',
                 cursor: 'pointer',
                 transition: 'color 0.15s ease, background-color 0.15s ease'
               }}
@@ -781,14 +800,28 @@ export const Sidebar = ({
                 <span style={{
                   position: 'absolute',
                   left: '-6px',
-                  top: '6px',
-                  bottom: '6px',
+                  top: '8px',
+                  bottom: '8px',
                   width: '2px',
                   backgroundColor: 'var(--accent)',
                   borderRadius: '2px'
                 }} />
               )}
               {item.icon}
+              <span style={{ fontSize: '9.5px', fontWeight: 500, letterSpacing: '0.1px', lineHeight: 1 }}>
+                {item.shortLabel}
+              </span>
+              {item.id === 'git' && gitAuthExpired && (
+                <span style={{
+                  position: 'absolute',
+                  top: '5px',
+                  right: '6px',
+                  width: '7px',
+                  height: '7px',
+                  borderRadius: '50%',
+                  backgroundColor: 'var(--warning)'
+                }} />
+              )}
             </button>
           );
         })}
@@ -1054,6 +1087,7 @@ export const Sidebar = ({
                   searchAnalysis.matches.slice(0, 100).map((match, idx) => (
                     <button
                       key={`${match.file.id}-${match.lineNum}-${idx}`}
+                      title={match.file.name}
                       onClick={() => onSelectFile(match.file.id)}
                       className="cs-nav-item"
                       style={{
@@ -1134,12 +1168,57 @@ export const Sidebar = ({
                           Open ↗
                         </a>
                       </div>
-                      <div style={{ fontSize: '12px', color: 'var(--muted)' }}>
-                        Branch: <span style={{ color: 'var(--text)', fontFamily: 'monospace' }}>{githubBranch || 'main'}</span>
+                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px', fontSize: '12px', color: 'var(--muted)' }}>
+                        <span>Branch</span>
+                        {isEditor && onSwitchBranch && githubBranches.length > 0 ? (
+                          <select
+                            aria-label="Switch branch"
+                            value={githubBranch || 'main'}
+                            disabled={isPullingGithub}
+                            onChange={(e) => onSwitchBranch(e.target.value)}
+                            className="cs-select"
+                            style={{ height: '28px', fontSize: '12px', fontFamily: 'monospace', maxWidth: '150px', flex: 1 }}
+                          >
+                            {(githubBranches.includes(githubBranch || 'main')
+                              ? githubBranches
+                              : [githubBranch || 'main', ...githubBranches]
+                            ).map((b) => (
+                              <option key={b} value={b}>{b}</option>
+                            ))}
+                          </select>
+                        ) : (
+                          <span style={{ color: 'var(--text)', fontFamily: 'monospace' }}>{githubBranch || 'main'}</span>
+                        )}
                       </div>
                     </div>
 
-                    {gitStatus?.remoteBehind && (
+                    {gitAuthExpired && (
+                      <div style={{
+                        padding: '10px',
+                        borderRadius: '6px',
+                        backgroundColor: 'var(--warning-soft)',
+                        border: '1px solid rgba(251, 191, 36, 0.35)',
+                        display: 'flex',
+                        flexDirection: 'column',
+                        gap: '8px',
+                        fontSize: '12px',
+                        color: 'var(--warning)',
+                        lineHeight: 1.45
+                      }}>
+                        <span>GitHub authorization expired — Push and Pull are paused until you reconnect.</span>
+                        {onReconnectGithub && (
+                          <button
+                            onClick={onReconnectGithub}
+                            className="cs-btn-primary"
+                            style={{ height: '30px', fontSize: '12px' }}
+                          >
+                            Reconnect GitHub
+                          </button>
+                        )}
+                      </div>
+                    )}
+
+                    {gitStatus?.remoteBehind && !gitAuthExpired && (
                       <div style={{
                         padding: '10px',
                         borderRadius: '6px',
@@ -1167,18 +1246,24 @@ export const Sidebar = ({
 
                     {isEditor && (
                       <div style={{ display: 'flex', gap: '8px' }}>
-                        {onOpenPushModal && (
-                          <button
-                            onClick={onOpenPushModal}
-                            className="cs-btn-primary"
-                            style={{ flex: 1, height: '34px', fontSize: '12.5px' }}
-                          >
-                            Push{gitStatus && gitStatus.changedCount > 0 ? ` (${gitStatus.changedCount})` : ''}
-                          </button>
-                        )}
+                        {onOpenPushModal && (() => {
+                          const canPush = !gitAuthExpired && !isLoadingGitStatus && Boolean(gitStatus && gitStatus.changedCount > 0);
+                          return (
+                            <button
+                              onClick={onOpenPushModal}
+                              disabled={!canPush}
+                              title={gitAuthExpired ? 'Reconnect GitHub first' : canPush ? 'Push changes to GitHub' : 'No changes to push'}
+                              className="cs-btn-primary"
+                              style={{ flex: 1, height: '34px', fontSize: '12.5px' }}
+                            >
+                              Push{gitStatus && gitStatus.changedCount > 0 ? ` (${gitStatus.changedCount})` : ''}
+                            </button>
+                          );
+                        })()}
                         <button
                           onClick={onPullGithub}
-                          disabled={isPullingGithub}
+                          disabled={gitAuthExpired || isPullingGithub}
+                          title={gitAuthExpired ? 'Reconnect GitHub first' : 'Pull latest from GitHub'}
                           className="cs-btn-secondary"
                           style={{ height: '34px', padding: '0 12px', fontSize: '12.5px' }}
                         >
@@ -1202,6 +1287,7 @@ export const Sidebar = ({
                             return (
                               <button
                                 key={cf.path}
+                                title={cf.path}
                                 onClick={() => {
                                   if (matched) onSelectFile(matched.id);
                                 }}
@@ -1283,7 +1369,24 @@ export const Sidebar = ({
               }}>
                 Editor Settings
               </div>
-              <div style={{ padding: '14px', display: 'flex', flexDirection: 'column', gap: '16px' }}>
+              <div style={{ padding: '14px', display: 'flex', flexDirection: 'column', gap: '16px', overflowY: 'auto' }}>
+                <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
+                  <label htmlFor="editor-theme" style={{ fontSize: '12.5px', fontWeight: 500, color: 'var(--text)' }}>
+                    Color theme
+                  </label>
+                  <select
+                    id="editor-theme"
+                    value={editorSettings.theme || 'obsidian'}
+                    onChange={(e) => onChangeEditorSettings({ ...editorSettings, theme: e.target.value as 'obsidian' | 'midnight' | 'contrast' })}
+                    className="cs-select"
+                    style={{ height: '36px', fontSize: '13px' }}
+                  >
+                    <option value="obsidian">Obsidian Dark</option>
+                    <option value="midnight">GitHub Midnight</option>
+                    <option value="contrast">High Contrast</option>
+                  </select>
+                </div>
+
                 <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
                   <label htmlFor="editor-font-size" style={{ fontSize: '12.5px', fontWeight: 500, color: 'var(--text)' }}>
                     Font size
@@ -1292,8 +1395,8 @@ export const Sidebar = ({
                     id="editor-font-size"
                     value={editorSettings.fontSize}
                     onChange={(e) => onChangeEditorSettings({ ...editorSettings, fontSize: Number(e.target.value) })}
-                    className="cs-input"
-                    style={{ height: '36px', padding: '0 10px', fontSize: '13px', backgroundColor: 'var(--bg)' }}
+                    className="cs-select"
+                    style={{ height: '36px', fontSize: '13px' }}
                   >
                     <option value={12}>12px (Compact)</option>
                     <option value={14}>14px (Default)</option>
@@ -1309,8 +1412,8 @@ export const Sidebar = ({
                     id="editor-tab-size"
                     value={editorSettings.tabSize}
                     onChange={(e) => onChangeEditorSettings({ ...editorSettings, tabSize: Number(e.target.value) })}
-                    className="cs-input"
-                    style={{ height: '36px', padding: '0 10px', fontSize: '13px', backgroundColor: 'var(--bg)' }}
+                    className="cs-select"
+                    style={{ height: '36px', fontSize: '13px' }}
                   >
                     <option value={2}>2 spaces</option>
                     <option value={4}>4 spaces</option>
@@ -1321,6 +1424,7 @@ export const Sidebar = ({
                   <span>Word wrap</span>
                   <input
                     type="checkbox"
+                    className="cs-switch"
                     checked={editorSettings.wordWrap}
                     onChange={(e) => onChangeEditorSettings({ ...editorSettings, wordWrap: e.target.checked })}
                   />
@@ -1330,15 +1434,48 @@ export const Sidebar = ({
                   <span>Line numbers</span>
                   <input
                     type="checkbox"
+                    className="cs-switch"
                     checked={editorSettings.lineNumbers}
                     onChange={(e) => onChangeEditorSettings({ ...editorSettings, lineNumbers: e.target.checked })}
                   />
                 </label>
 
+                <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
+                  <span style={{ fontSize: '11.5px', fontWeight: 600, color: 'var(--muted)' }}>
+                    Live preview
+                  </span>
+                  <div style={{
+                    borderRadius: '8px',
+                    border: '1px solid var(--border)',
+                    backgroundColor: editorSettings.theme === 'midnight' ? '#0D1117' : editorSettings.theme === 'contrast' ? '#07090C' : '#0B0D10',
+                    padding: '10px 12px',
+                    fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace',
+                    fontSize: `${editorSettings.fontSize}px`,
+                    lineHeight: 1.55,
+                    color: 'var(--text)',
+                    whiteSpace: editorSettings.wordWrap ? 'pre-wrap' : 'pre',
+                    overflowX: 'auto'
+                  }}>
+                    <div>
+                      {editorSettings.lineNumbers && <span style={{ color: '#64748B', marginRight: '10px' }}>1</span>}
+                      <span style={{ color: '#818CF8' }}>function</span> sync() {'{'}
+                    </div>
+                    <div>
+                      {editorSettings.lineNumbers && <span style={{ color: '#64748B', marginRight: '10px' }}>2</span>}
+                      {' '.repeat(editorSettings.tabSize)}
+                      <span style={{ color: '#34D399' }}>return</span> <span style={{ color: '#FACC15' }}>"live"</span>;
+                    </div>
+                    <div>
+                      {editorSettings.lineNumbers && <span style={{ color: '#64748B', marginRight: '10px' }}>3</span>}
+                      {'}'}
+                    </div>
+                  </div>
+                </div>
+
                 <button
                   onClick={onOpenShortcuts}
                   className="cs-btn-secondary"
-                  style={{ height: '34px', fontSize: '12.5px', marginTop: '4px' }}
+                  style={{ height: '34px', fontSize: '12.5px', marginTop: '2px' }}
                 >
                   Keyboard shortcuts (?)
                 </button>

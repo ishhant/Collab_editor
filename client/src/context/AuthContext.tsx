@@ -6,6 +6,10 @@ export interface AuthUser {
   name: string;
   email: string;
   picture: string;
+  role?: 'user' | 'admin';
+  plan?: 'free' | 'plus';
+  isAdmin?: boolean;
+  extraWorkspaceSlots?: number;
   referralCode?: string;
   referralBonusWorkspaces?: number;
   hasCompletedTour?: boolean;
@@ -55,18 +59,21 @@ export const AuthProvider = ({ children }: { children: ReactNode }) => {
         headers: { Authorization: `Bearer ${savedToken}` }
       })
         .then(async (res) => {
+          if (res.status === 401 || res.status === 403) {
+            localStorage.removeItem('authToken');
+            localStorage.removeItem('authUser');
+            setToken(null);
+            setUser(null);
+            return;
+          }
           if (!res.ok) {
-            throw new Error('Session expired');
+            return;
           }
           const data = await res.json();
           setUser(data.user);
           localStorage.setItem('authUser', JSON.stringify(data.user));
         })
         .catch(() => {
-          localStorage.removeItem('authToken');
-          localStorage.removeItem('authUser');
-          setToken(null);
-          setUser(null);
         })
         .finally(() => setIsAuthLoading(false));
     } else {

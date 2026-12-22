@@ -46,7 +46,9 @@ export const GithubCallback = () => {
         if (!res.ok) {
           throw new Error(data.error || 'Failed to connect GitHub');
         }
-        navigate('/', { replace: true });
+        const returnTo = sessionStorage.getItem('github_return_to') || '/';
+        sessionStorage.removeItem('github_return_to');
+        navigate(returnTo, { replace: true });
       })
       .catch((err) => {
         setError(err instanceof Error ? err.message : 'Failed to connect GitHub');

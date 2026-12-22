@@ -10,12 +10,15 @@ import { OAuth2Client } from 'google-auth-library';
 import jwt from 'jsonwebtoken';
 import { RoomModel } from './models/Room';
 import { UserModel } from './models/User';
+import { SystemSettingsModel } from './models/SystemSettings';
+import { AuditLogModel } from './models/AuditLog';
 
 interface JwtPayload {
   userId: string;
   name: string;
   email: string;
   picture: string;
+  isAdmin?: boolean;
 }
 
 interface AuthenticatedRequest extends Request {
@@ -24,40 +27,142 @@ interface AuthenticatedRequest extends Request {
 
 const app = express();
 app.use(cors());
-app.use(express.json({ limit: '12mb' }));
+app.use(express.json({ limit: '55mb' }));
 
 const MONGODB_URI = process.env.MONGODB_URI || '';
 const GOOGLE_CLIENT_ID = process.env.GOOGLE_CLIENT_ID || '';
 const GITHUB_CLIENT_ID = process.env.GITHUB_CLIENT_ID || '';
 const GITHUB_CLIENT_SECRET = process.env.GITHUB_CLIENT_SECRET || '';
 const JWT_SECRET = process.env.JWT_SECRET || 'cosync-dev-secret-change-in-production';
+const SUPER_ADMIN_EMAIL = (process.env.ADMIN_EMAIL || 'ishantsharma.sharma123@gmail.com').trim().toLowerCase();
 
 const googleClient = new OAuth2Client(GOOGLE_CLIENT_ID);
 
-const MAX_IMPORT_BYTES = 10 * 1024 * 1024;
-const MAX_SINGLE_FILE_BYTES = 1024 * 1024;
 const BASE_WORKSPACES_LIMIT = 2;
 const MAX_REFERRAL_BONUS = 3;
+const PLUS_MAX_WORKSPACES = 9999;
+const FREE_TOTAL_STORAGE_MB = 10;
+const PLUS_TOTAL_STORAGE_MB = 50;
 const WORKSPACE_NAME_REGEX = /^[a-zA-Z0-9][a-zA-Z0-9-_ ]{0,39}$/;
+
+const isAdminRecord = (user: { email?: string; role?: string } | null | undefined) =>
+  Boolean(user && ((user.email || '').trim().toLowerCase() === SUPER_ADMIN_EMAIL || user.role === 'admin'));
+
+const isPlusRecord = (user: { email?: string; role?: string; plan?: string } | null | undefined) =>
+  Boolean(user && (isAdminRecord(user) || user.plan === 'plus'));
+
+const normalizeAnnouncementStyle = (style?: string): 'neutral' | 'green' | 'amber' | 'red' => {
+  switch (style) {
+    case 'green':
+    case 'success':
+      return 'green';
+    case 'amber':
+    case 'warning':
+      return 'amber';
+    case 'red':
+    case 'danger':
+      return 'red';
+    case 'neutral':
+    case 'info':
+    default:
+      return 'neutral';
+  }
+};
+
+const maskEmailAddress = (email: string) => {
+  const trimmed = (email || '').trim();
+  const atIdx = trimmed.indexOf('@');
+  if (atIdx <= 0) return trimmed;
+  const local = trimmed.slice(0, atIdx);
+  const domain = trimmed.slice(atIdx + 1);
+  if (local.length <= 2) {
+    return `${local[0]}***@${domain}`;
+  }
+  const head = local.slice(0, Math.min(3, local.length - 1));
+  const tail = local.slice(-1);
+  return `${head}***${tail}@${domain}`;
+};
+
+const getEffectiveLimits = (settings: {
+  baseWorkspaceLimit?: number;
+  maxInviteBonus?: number;
+  freeTotalStorageMb?: number;
+  plusTotalStorageMb?: number;
+}) => {
+  const baseWorkspaceLimit = Math.max(1, Math.min(20, settings.baseWorkspaceLimit || BASE_WORKSPACES_LIMIT));
+  const maxInviteBonus = Math.max(0, Math.min(10, settings.maxInviteBonus ?? MAX_REFERRAL_BONUS));
+  const freeTotalStorageMb = Math.max(1, Math.min(500, settings.freeTotalStorageMb || FREE_TOTAL_STORAGE_MB));
+  const plusTotalStorageMb = Math.max(freeTotalStorageMb, Math.min(5000, settings.plusTotalStorageMb || PLUS_TOTAL_STORAGE_MB));
+  return {
+    baseWorkspaceLimit,
+    maxInviteBonus,
+    freeTotalStorageMb,
+    freeTotalStorageBytes: freeTotalStorageMb * 1024 * 1024,
+    plusTotalStorageMb,
+    plusTotalStorageBytes: plusTotalStorageMb * 1024 * 1024
+  };
+};
+
+const recordAuditLog = async (
+  actor: { userId: string; name: string; email: string },
+  action: string,
+  targetType: 'user' | 'workspace' | 'system',
+  targetId: string,
+  targetLabel: string,
+  details = ''
+) => {
+  try {
+    await AuditLogModel.create({
+      actorId: actor.userId,
+      actorName: actor.name,
+      actorEmail: actor.email,
+      action,
+      targetType,
+      targetId,
+      targetLabel,
+      details
+    });
+  } catch (err) {
+    console.error('Failed to write audit log:', err);
+  }
+};
+
+const getSystemSettings = async () => {
+  let settings = await SystemSettingsModel.findOne({ key: 'global' });
+  if (!settings) {
+    settings = await SystemSettingsModel.create({
+      key: 'global',
+      freeTotalStorageMb: FREE_TOTAL_STORAGE_MB,
+      plusTotalStorageMb: PLUS_TOTAL_STORAGE_MB,
+      quotaTierVersion: 2
+    });
+  } else if ((settings.quotaTierVersion || 0) < 2) {
+    settings.freeTotalStorageMb = FREE_TOTAL_STORAGE_MB;
+    settings.plusTotalStorageMb = PLUS_TOTAL_STORAGE_MB;
+    settings.quotaTierVersion = 2;
+    await settings.save();
+  }
+  return settings;
+};
 
 const SAMPLE_WORKSPACE_FILES = [
   {
     name: 'README.md',
     type: 'file' as const,
     language: 'markdown',
-    content: '# Try Editing with a Friend\n\nWelcome to your live collaborative playground!\n\n1. Click Share (top right) and copy the invite link for a friend.\n2. Open app.js and click Run to see live JavaScript console output.\n3. Join Voice chat, hold Space (or Alt+Space) to speak, and test Follow Speaker!\n'
+    content: '# Interactive Playground\n\nWelcome to your collaborative workspace.\n\n1. Click Share in the top bar to copy an invite link for your team.\n2. Open app.js or index.html to edit code together in real time.\n3. Join Voice chat and hold Space (or Alt+Space) for Push-to-Talk.\n'
   },
   {
     name: 'app.js',
     type: 'file' as const,
     language: 'javascript',
-    content: 'function greetCollaborator(name) {\n  return `Hello ${name}, edits sync live across every screen!`;\n}\n\nconsole.log(greetCollaborator("Team"));\nconsole.log("Click Run anytime to test changes!");\n'
+    content: 'function greetCollaborator(name) {\n  return `Hello ${name}, edits sync live across every screen!`;\n}\n\nconsole.log(greetCollaborator("Team"));\n'
   },
   {
     name: 'index.html',
     type: 'file' as const,
     language: 'html',
-    content: '<div class="welcome-card">\n  <h1>CoSync Live Playground</h1>\n  <p>Edit this HTML or styles.css and click Run to preview live.</p>\n</div>\n'
+    content: '<div class="welcome-card">\n  <h1>CoSync Playground</h1>\n  <p>Edit this HTML and styles.css together in real time.</p>\n</div>\n'
   },
   {
     name: 'styles.css',
@@ -68,20 +173,59 @@ const SAMPLE_WORKSPACE_FILES = [
 ];
 
 const ensureUserReferralAndLimit = async (userId: string) => {
-  const user = await UserModel.findById(userId);
+  const [user, settings] = await Promise.all([
+    UserModel.findById(userId),
+    getSystemSettings()
+  ]);
+  const limits = getEffectiveLimits(settings);
   if (!user) {
-    return { limit: BASE_WORKSPACES_LIMIT, bonus: 0, referralCode: '', hasCompletedTour: false };
+    return {
+      limit: limits.baseWorkspaceLimit,
+      bonus: 0,
+      extraSlots: 0,
+      referralCode: '',
+      hasCompletedTour: false,
+      isAdmin: false,
+      isPlus: false,
+      role: 'user' as const,
+      plan: 'free' as const,
+      totalStorageLimitBytes: limits.freeTotalStorageBytes,
+      limits
+    };
   }
+  let dirty = false;
   if (!user.referralCode) {
     user.referralCode = crypto.randomBytes(4).toString('hex');
+    dirty = true;
+  }
+  const superAdmin = (user.email || '').trim().toLowerCase() === SUPER_ADMIN_EMAIL;
+  if (superAdmin && user.role !== 'admin') {
+    user.role = 'admin';
+    dirty = true;
+  }
+  if (superAdmin && user.plan !== 'plus') {
+    user.plan = 'plus';
+    dirty = true;
+  }
+  if (dirty) {
     await user.save();
   }
-  const bonus = Math.min(MAX_REFERRAL_BONUS, user.referralBonusWorkspaces || 0);
+  const isAdmin = isAdminRecord(user);
+  const isPlus = isPlusRecord(user);
+  const bonus = Math.min(limits.maxInviteBonus, user.referralBonusWorkspaces || 0);
+  const extraSlots = Math.max(0, user.extraWorkspaceSlots || 0);
   return {
-    limit: BASE_WORKSPACES_LIMIT + bonus,
+    limit: isPlus ? PLUS_MAX_WORKSPACES : limits.baseWorkspaceLimit + bonus + extraSlots,
     bonus,
+    extraSlots,
     referralCode: user.referralCode,
-    hasCompletedTour: Boolean(user.hasCompletedTour)
+    hasCompletedTour: Boolean(user.hasCompletedTour),
+    isAdmin,
+    isPlus,
+    role: isAdmin ? ('admin' as const) : ('user' as const),
+    plan: isPlus ? ('plus' as const) : ('free' as const),
+    totalStorageLimitBytes: isPlus ? limits.plusTotalStorageBytes : limits.freeTotalStorageBytes,
+    limits
   };
 };
 
@@ -102,13 +246,13 @@ const BINARY_EXTENSIONS = new Set([
   'woff', 'woff2', 'ttf', 'eot', 'otf', 'mp4', 'mp3', 'wav', 'avi', 'mov'
 ]);
 
-const shouldSkipGitHubPath = (itemPath: string, size?: number) => {
+const shouldSkipGitHubPath = (itemPath: string, size?: number, maxSingleBytes = PLUS_TOTAL_STORAGE_MB * 1024 * 1024) => {
   const parts = itemPath.split('/');
   if (parts.some((p) => IGNORED_EXACT_NAMES.has(p))) return true;
   if (IGNORED_PATH_PREFIXES.some((prefix) => itemPath.startsWith(prefix))) return true;
   const ext = itemPath.split('.').pop()?.toLowerCase() || '';
   if (BINARY_EXTENSIONS.has(ext)) return true;
-  if (typeof size === 'number' && size > MAX_SINGLE_FILE_BYTES) return true;
+  if (typeof size === 'number' && size > maxSingleBytes) return true;
   return false;
 };
 
@@ -177,9 +321,28 @@ const computeSimpleLineDiff = (oldText: string, newText: string) => {
   return { additions, deletions, preview };
 };
 
-mongoose.connect(MONGODB_URI)
-  .then(() => console.log('Connected to MongoDB Successfully!'))
-  .catch(err => console.error('MongoDB Connection Error:', err));
+const escapeRegex = (val: string) => val.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+const connectMongoWithRetry = () => {
+  mongoose.connect(MONGODB_URI, { serverSelectionTimeoutMS: 8000 })
+    .then(async () => {
+      console.log('Connected to MongoDB Successfully!');
+      try {
+        await UserModel.updateOne(
+          { email: new RegExp(`^${escapeRegex(SUPER_ADMIN_EMAIL)}$`, 'i') },
+          { $set: { role: 'admin', isSuspended: false } }
+        );
+      } catch (syncErr) {
+        console.error('Super admin sync error:', syncErr);
+      }
+    })
+    .catch((err) => {
+      console.error('MongoDB Connection Error:', err);
+      setTimeout(connectMongoWithRetry, 4000);
+    });
+};
+
+connectMongoWithRetry();
 
 const detectLanguage = (fileName: string) => {
   const ext = fileName.split('.').pop()?.toLowerCase() || '';
@@ -211,6 +374,41 @@ const getRoomLanguages = (files: Array<{ type?: string; language?: string }>) =>
   return Array.from(seen).slice(0, 5);
 };
 
+const getRoomLanguageStats = (files: Array<{ type?: string; language?: string; content?: string }>) => {
+  const counts = new Map<string, number>();
+  let total = 0;
+  for (const f of files) {
+    if (f.type !== 'folder' && f.language && f.language !== 'text') {
+      const weight = Math.max(1, Buffer.byteLength(f.content || '', 'utf8'));
+      counts.set(f.language, (counts.get(f.language) || 0) + weight);
+      total += weight;
+    }
+  }
+  if (total === 0) return [];
+  const entries = Array.from(counts.entries())
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, 4);
+  const topTotal = entries.reduce((acc, [, v]) => acc + v, 0);
+  if (topTotal === 0) return [];
+
+  const exact = entries.map(([language, bytes]) => {
+    const raw = (bytes / topTotal) * 100;
+    return { language, floor: Math.floor(raw), remainder: raw - Math.floor(raw) };
+  });
+  let remaining = 100 - exact.reduce((acc, e) => acc + e.floor, 0);
+  const order = [...exact].map((e, i) => ({ i, r: e.remainder })).sort((a, b) => b.r - a.r);
+  const percents = exact.map((e) => e.floor);
+  let k = 0;
+  while (remaining > 0 && order.length > 0) {
+    percents[order[k % order.length].i] += 1;
+    remaining -= 1;
+    k += 1;
+  }
+  return entries
+    .map(([language], idx) => ({ language, percent: percents[idx] }))
+    .filter((item) => item.percent > 0);
+};
+
 const getRoomTotalBytes = (files: Array<{ type?: string; content?: string }>) => {
   let total = 0;
   for (const f of files) {
@@ -221,27 +419,38 @@ const getRoomTotalBytes = (files: Array<{ type?: string; content?: string }>) =>
   return total;
 };
 
+const getRoomCreatorId = (createdBy: unknown): string => {
+  if (!createdBy) return '';
+  if (typeof createdBy === 'object' && '_id' in (createdBy as Record<string, unknown>)) {
+    return String((createdBy as { _id?: unknown })._id || '');
+  }
+  return String(createdBy);
+};
+
 const getUserRoomAccess = (
   room: {
-    createdBy?: mongoose.Types.ObjectId | null;
+    createdBy?: unknown;
     shareVisibility?: string;
     shareRole?: string;
     invitedEmails?: string[];
   },
   user: JwtPayload
 ) => {
-  const isOwner = room.createdBy?.toString() === user.userId;
+  const isOwner = getRoomCreatorId(room.createdBy) === user.userId;
   if (isOwner) {
-    return { allowed: true, isOwner: true, role: 'editor' as const };
+    return { allowed: true, isOwner: true, role: 'editor' as const, isAdminView: false };
+  }
+  if (user.isAdmin) {
+    return { allowed: true, isOwner: false, role: 'viewer' as const, isAdminView: true };
   }
   if (room.shareVisibility === 'invited') {
     const allowedEmails = (room.invitedEmails || []).map((e) => e.toLowerCase());
     if (!allowedEmails.includes(user.email.toLowerCase())) {
-      return { allowed: false, isOwner: false, role: 'viewer' as const };
+      return { allowed: false, isOwner: false, role: 'viewer' as const, isAdminView: false };
     }
   }
   const role = room.shareRole === 'viewer' ? ('viewer' as const) : ('editor' as const);
-  return { allowed: true, isOwner: false, role };
+  return { allowed: true, isOwner: false, role, isAdminView: false };
 };
 
 const formatRoomSummary = (room: {
@@ -266,10 +475,54 @@ const formatRoomSummary = (room: {
   fileCount: room.files.filter((f) => f.type !== 'folder').length,
   totalBytes: getRoomTotalBytes(room.files),
   languages: getRoomLanguages(room.files),
+  languageStats: getRoomLanguageStats(room.files),
   updatedAt: room.lastEditedAt || room.updatedAt
 });
 
-const requireAuth = (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
+const handleGithubRouteError = (res: Response, error: unknown, fallbackMessage: string) => {
+  if (error instanceof GithubApiError && error.status === 401) {
+    res.status(401).json({
+      error: 'GitHub authorization expired or was revoked. Reconnect GitHub to continue.',
+      needsReconnect: true
+    });
+    return;
+  }
+  const status = error instanceof GithubApiError && error.status >= 400 && error.status < 600
+    ? error.status
+    : 500;
+  res.status(status).json({ error: error instanceof Error ? error.message : fallbackMessage });
+};
+
+const formatBytesServer = (bytes: number) => {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+};
+
+const checkWorkspaceImportLimits = async (
+  userId: string,
+  excludeRoomId: string | null,
+  incomingBytes: number,
+  isPlus: boolean,
+  limits: ReturnType<typeof getEffectiveLimits>
+): Promise<string | null> => {
+  const query: Record<string, unknown> = { createdBy: userId };
+  if (excludeRoomId) query.roomId = { $ne: excludeRoomId };
+  const otherRooms = await RoomModel.find(query).select('files');
+  const usedOtherBytes = otherRooms.reduce((sum, r) => sum + getRoomTotalBytes(r.files), 0);
+  const totalLimitBytes = isPlus ? limits.plusTotalStorageBytes : limits.freeTotalStorageBytes;
+  const totalLimitMb = isPlus ? limits.plusTotalStorageMb : limits.freeTotalStorageMb;
+  const remainingBytes = Math.max(0, totalLimitBytes - usedOtherBytes);
+  if (incomingBytes > remainingBytes) {
+    if (usedOtherBytes === 0) {
+      return `Workspace exceeds your ${totalLimitMb} MB ${isPlus ? 'Plus' : 'Free'} plan storage limit.`;
+    }
+    return `Workspace (${formatBytesServer(incomingBytes)}) exceeds your remaining ${isPlus ? 'Plus' : 'Free'} plan storage (${formatBytesServer(remainingBytes)} left of ${totalLimitMb} MB).`;
+  }
+  return null;
+};
+
+const requireAuth = async (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
   const authHeader = req.headers.authorization;
   if (!authHeader || !authHeader.startsWith('Bearer ')) {
     res.status(401).json({ error: 'Authentication required' });
@@ -279,12 +532,69 @@ const requireAuth = (req: AuthenticatedRequest, res: Response, next: NextFunctio
   const token = authHeader.split(' ')[1];
   try {
     const decoded = jwt.verify(token, JWT_SECRET) as JwtPayload;
-    req.user = decoded;
+    if (mongoose.connection.readyState !== 1) {
+      res.status(503).json({ error: 'Database connection warming up' });
+      return;
+    }
+    const dbUser = await UserModel.findById(decoded.userId).select('role email isSuspended suspensionReason lastActiveAt');
+    if (!dbUser) {
+      res.status(401).json({ error: 'Account not found' });
+      return;
+    }
+    const adminFlag = isAdminRecord(dbUser);
+    if (dbUser.isSuspended && (dbUser.email || '').trim().toLowerCase() !== SUPER_ADMIN_EMAIL) {
+      const reasonSuffix = dbUser.suspensionReason ? ` Reason: ${dbUser.suspensionReason}` : '';
+      res.status(403).json({ error: `Your account has been suspended by an administrator.${reasonSuffix}` });
+      return;
+    }
+    const lastActive = dbUser.lastActiveAt ? new Date(dbUser.lastActiveAt).getTime() : 0;
+    if (Date.now() - lastActive > 60000) {
+      UserModel.updateOne({ _id: dbUser._id }, { $set: { lastActiveAt: new Date() } }).catch(() => {});
+    }
+    req.user = {
+      ...decoded,
+      email: dbUser.email,
+      isAdmin: adminFlag
+    };
     next();
   } catch {
     res.status(401).json({ error: 'Invalid or expired token' });
   }
 };
+
+const requireAdmin = (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
+  if (!req.user?.isAdmin) {
+    res.status(403).json({ error: 'Admin access required' });
+    return;
+  }
+  next();
+};
+
+app.get('/api/system/status', async (req, res) => {
+  try {
+    const settings = await getSystemSettings();
+    const limits = getEffectiveLimits(settings);
+    const expiresAt = settings.announcementExpiresAt ? new Date(settings.announcementExpiresAt) : null;
+    const isExpired = Boolean(expiresAt && expiresAt.getTime() <= Date.now());
+    res.json({
+      announcementText: isExpired ? '' : (settings.announcementText || ''),
+      announcementType: normalizeAnnouncementStyle(settings.announcementType),
+      announcementAudience: settings.announcementAudience || 'all',
+      announcementExpiresAt: expiresAt && !isExpired ? expiresAt.toISOString() : null,
+      pauseNewSignups: Boolean(settings.pauseNewSignups),
+      pauseRoomCreation: Boolean(settings.pauseRoomCreation),
+      maintenanceMode: Boolean(settings.maintenanceMode),
+      limits: {
+        baseWorkspaceLimit: limits.baseWorkspaceLimit,
+        maxInviteBonus: limits.maxInviteBonus,
+        freeTotalStorageMb: limits.freeTotalStorageMb,
+        plusTotalStorageMb: limits.plusTotalStorageMb
+      }
+    });
+  } catch {
+    res.status(500).json({ error: 'Failed to load system status' });
+  }
+});
 
 app.get('/', (req, res) => {
   res.send('Hello from the CoSync Backend!');
@@ -303,19 +613,41 @@ app.post('/api/auth/google', async (req, res) => {
       return;
     }
 
-    const ticket = await googleClient.verifyIdToken({
-      idToken: credential,
-      audience: GOOGLE_CLIENT_ID
-    });
+    if (mongoose.connection.readyState !== 1) {
+      res.status(503).json({ error: 'Database is connecting. Please try again in a few seconds.' });
+      return;
+    }
 
-    const payload = ticket.getPayload();
+    let payload;
+    try {
+      const ticket = await googleClient.verifyIdToken({
+        idToken: credential,
+        audience: GOOGLE_CLIENT_ID
+      });
+      payload = ticket.getPayload();
+    } catch (verifyErr) {
+      console.error('Google token verification error:', verifyErr);
+      res.status(401).json({ error: 'Invalid or expired Google Sign-In token' });
+      return;
+    }
+
     if (!payload || !payload.sub || !payload.email) {
       res.status(401).json({ error: 'Invalid Google token' });
       return;
     }
 
+    const normalizedEmail = payload.email.trim().toLowerCase();
+    const isSuperAdmin = normalizedEmail === SUPER_ADMIN_EMAIL;
+    const settings = await getSystemSettings();
+    const limits = getEffectiveLimits(settings);
+
     let user = await UserModel.findOne({ googleId: payload.sub });
     if (!user) {
+      if (settings.pauseNewSignups && !isSuperAdmin) {
+        res.status(403).json({ error: 'New signups are temporarily paused.' });
+        return;
+      }
+
       const cleanRef = typeof referralCode === 'string' ? referralCode.trim().toLowerCase() : '';
       const referrer = cleanRef ? await UserModel.findOne({ referralCode: cleanRef }) : null;
 
@@ -324,30 +656,48 @@ app.post('/api/auth/google', async (req, res) => {
         name: payload.name || payload.email.split('@')[0],
         email: payload.email,
         picture: payload.picture || '',
+        role: isSuperAdmin ? 'admin' : 'user',
+        plan: isSuperAdmin ? 'plus' : 'free',
         referralCode: crypto.randomBytes(4).toString('hex'),
         referredBy: referrer ? referrer._id : null,
+        lastActiveAt: new Date(),
         hasCompletedTour: false
       });
 
-      if (referrer && (referrer.referralBonusWorkspaces || 0) < MAX_REFERRAL_BONUS) {
+      if (referrer && (referrer.referralBonusWorkspaces || 0) < limits.maxInviteBonus) {
         referrer.referralBonusWorkspaces = (referrer.referralBonusWorkspaces || 0) + 1;
         await referrer.save();
       }
     } else {
+      if (user.isSuspended && !isSuperAdmin) {
+        const reasonSuffix = user.suspensionReason ? ` Reason: ${user.suspensionReason}` : '';
+        res.status(403).json({ error: `Your account has been suspended by an administrator.${reasonSuffix}` });
+        return;
+      }
       user.name = payload.name || user.name;
       user.picture = payload.picture || user.picture;
+      user.lastActiveAt = new Date();
+      if (isSuperAdmin && user.role !== 'admin') {
+        user.role = 'admin';
+      }
+      if (isSuperAdmin && user.plan !== 'plus') {
+        user.plan = 'plus';
+      }
       if (!user.referralCode) {
         user.referralCode = crypto.randomBytes(4).toString('hex');
       }
       await user.save();
     }
 
+    const adminFlag = isAdminRecord(user);
+    const plusFlag = isPlusRecord(user);
     const token = jwt.sign(
       {
         userId: user._id.toString(),
         name: user.name,
         email: user.email,
-        picture: user.picture
+        picture: user.picture,
+        isAdmin: adminFlag
       },
       JWT_SECRET,
       { expiresIn: '7d' }
@@ -360,8 +710,12 @@ app.post('/api/auth/google', async (req, res) => {
         name: user.name,
         email: user.email,
         picture: user.picture,
+        role: adminFlag ? 'admin' : 'user',
+        plan: plusFlag ? 'plus' : 'free',
+        isAdmin: adminFlag,
+        extraWorkspaceSlots: Math.max(0, user.extraWorkspaceSlots || 0),
         referralCode: user.referralCode,
-        referralBonusWorkspaces: Math.min(MAX_REFERRAL_BONUS, user.referralBonusWorkspaces || 0),
+        referralBonusWorkspaces: Math.min(limits.maxInviteBonus, user.referralBonusWorkspaces || 0),
         hasCompletedTour: Boolean(user.hasCompletedTour)
       }
     });
@@ -379,6 +733,10 @@ app.get('/api/auth/me', requireAuth, async (req: AuthenticatedRequest, res) => {
       name: req.user!.name,
       email: req.user!.email,
       picture: req.user!.picture || '',
+      role: info.role,
+      plan: info.plan,
+      isAdmin: info.isAdmin,
+      extraWorkspaceSlots: info.extraSlots,
       referralCode: info.referralCode,
       referralBonusWorkspaces: info.bonus,
       hasCompletedTour: info.hasCompletedTour
@@ -397,16 +755,50 @@ app.post('/api/auth/tour-complete', requireAuth, async (req: AuthenticatedReques
 
 app.get('/api/rooms', requireAuth, async (req: AuthenticatedRequest, res) => {
   try {
-    const [userRooms, quotaInfo] = await Promise.all([
+    const settings = await getSystemSettings();
+    if (settings.maintenanceMode && !req.user!.isAdmin) {
+      res.status(503).json({ error: 'CoSync is currently in maintenance mode.', maintenanceMode: true });
+      return;
+    }
+    const lowerEmail = req.user!.email.trim().toLowerCase();
+    const [userRooms, sharedRoomsDocs, quotaInfo] = await Promise.all([
       RoomModel.find({ createdBy: req.user!.userId }).sort({ isPinned: -1, lastEditedAt: -1, updatedAt: -1 }),
+      RoomModel.find({
+        createdBy: { $ne: req.user!.userId },
+        invitedEmails: lowerEmail
+      })
+        .sort({ lastEditedAt: -1, updatedAt: -1 })
+        .populate('createdBy', 'name picture'),
       ensureUserReferralAndLimit(req.user!.userId)
     ]);
 
+    const mappedOwned = userRooms.map(formatRoomSummary);
+    const totalStorageBytes = mappedOwned.reduce((sum, r) => sum + (r.totalBytes || 0), 0);
+    const mappedShared = sharedRoomsDocs.map((room) => {
+      const ownerDoc = room.createdBy as unknown as { name?: string; picture?: string } | null;
+      return {
+        ...formatRoomSummary(room),
+        ownerName: ownerDoc?.name || 'Collaborator',
+        ownerPicture: ownerDoc?.picture || '',
+        sharedRole: room.shareRole === 'viewer' ? 'viewer' : 'editor'
+      };
+    });
+
     res.json({
-      rooms: userRooms.map(formatRoomSummary),
+      rooms: mappedOwned,
+      sharedRooms: mappedShared,
+      totalStorageBytes,
+      baseWorkspacesLimit: quotaInfo.limits.baseWorkspaceLimit,
       maxWorkspaces: quotaInfo.limit,
+      totalStorageLimitBytes: quotaInfo.totalStorageLimitBytes,
+      plusTotalStorageMb: quotaInfo.limits.plusTotalStorageMb,
+      freeTotalStorageMb: quotaInfo.limits.freeTotalStorageMb,
+      plan: quotaInfo.plan,
+      isPlus: quotaInfo.isPlus,
+      isAdmin: quotaInfo.isAdmin,
+      extraWorkspaceSlots: quotaInfo.extraSlots,
       referralBonusWorkspaces: quotaInfo.bonus,
-      maxReferralBonus: MAX_REFERRAL_BONUS,
+      maxReferralBonus: quotaInfo.limits.maxInviteBonus,
       referralCode: quotaInfo.referralCode,
       hasCompletedTour: quotaInfo.hasCompletedTour
     });
@@ -419,9 +811,56 @@ app.get('/api/rooms', requireAuth, async (req: AuthenticatedRequest, res) => {
 app.get('/api/github/status', requireAuth, async (req: AuthenticatedRequest, res) => {
   try {
     const user = await UserModel.findById(req.user!.userId).select('githubUsername githubAccessToken');
+    if (!user?.githubAccessToken) {
+      res.json({
+        connected: false,
+        status: 'disconnected',
+        needsReconnect: false,
+        githubUsername: ''
+      });
+      return;
+    }
+
+    try {
+      const ghRes = await fetch('https://api.github.com/user', {
+        headers: {
+          Authorization: `Bearer ${user.githubAccessToken}`,
+          Accept: 'application/vnd.github+json',
+          'User-Agent': 'CoSync-App'
+        },
+        signal: AbortSignal.timeout(4500)
+      });
+      if (ghRes.status === 401) {
+        res.json({
+          connected: false,
+          status: 'expired',
+          needsReconnect: true,
+          githubUsername: user.githubUsername || ''
+        });
+        return;
+      }
+      if (ghRes.ok) {
+        const ghData = await ghRes.json().catch(() => ({}));
+        const login = typeof ghData?.login === 'string' ? ghData.login : (user.githubUsername || '');
+        if (login && login !== user.githubUsername) {
+          UserModel.updateOne({ _id: req.user!.userId }, { $set: { githubUsername: login } }).catch(() => {});
+        }
+        res.json({
+          connected: true,
+          status: 'connected',
+          needsReconnect: false,
+          githubUsername: login
+        });
+        return;
+      }
+    } catch {
+    }
+
     res.json({
-      connected: Boolean(user?.githubAccessToken),
-      githubUsername: user?.githubUsername || ''
+      connected: true,
+      status: 'connected',
+      needsReconnect: false,
+      githubUsername: user.githubUsername || ''
     });
   } catch (error) {
     console.error('GitHub status error:', error);
@@ -589,11 +1028,19 @@ app.post('/api/github/preview-import', requireAuth, async (req: AuthenticatedReq
       return;
     }
 
-    const user = await UserModel.findById(req.user!.userId).select('githubAccessToken');
+    const [quotaInfo, user, existingRooms] = await Promise.all([
+      ensureUserReferralAndLimit(req.user!.userId),
+      UserModel.findById(req.user!.userId).select('githubAccessToken'),
+      RoomModel.find({ createdBy: req.user!.userId }).select('files')
+    ]);
     if (!user?.githubAccessToken) {
       res.status(400).json({ error: 'GitHub account is not connected' });
       return;
     }
+
+    const usedBytes = existingRooms.reduce((sum, r) => sum + getRoomTotalBytes(r.files), 0);
+    const remainingBytes = Math.max(0, quotaInfo.totalStorageLimitBytes - usedBytes);
+    const totalLimitMb = Math.round(quotaInfo.totalStorageLimitBytes / (1024 * 1024));
 
     const treeData = await githubFetch(
       `https://api.github.com/repos/${repoFullName}/git/trees/${encodeURIComponent(branch)}?recursive=1`,
@@ -607,7 +1054,7 @@ app.post('/api/github/preview-import', requireAuth, async (req: AuthenticatedReq
 
     for (const item of allItems) {
       if (item.type === 'blob') {
-        if (shouldSkipGitHubPath(item.path, item.size)) {
+        if (shouldSkipGitHubPath(item.path, item.size, quotaInfo.totalStorageLimitBytes)) {
           skippedCount += 1;
         } else {
           fileCount += 1;
@@ -616,26 +1063,41 @@ app.post('/api/github/preview-import', requireAuth, async (req: AuthenticatedReq
       }
     }
 
+    const exceedsLimit = totalBytes > remainingBytes;
     res.json({
       fileCount,
       totalBytes,
       skippedCount,
-      maxBytes: MAX_IMPORT_BYTES,
-      exceedsLimit: totalBytes > MAX_IMPORT_BYTES
+      maxBytes: remainingBytes,
+      exceedsLimit,
+      limitReason: exceedsLimit
+        ? (remainingBytes <= 0
+            ? `No storage remaining (${totalLimitMb} MB plan limit reached)`
+            : `Exceeds your remaining storage (${formatBytesServer(remainingBytes)} left)`)
+        : ''
     });
   } catch (error) {
     console.error('GitHub preview error:', error);
-    res.status(500).json({ error: error instanceof Error ? error.message : 'Failed to preview repository' });
+    handleGithubRouteError(res, error, 'Failed to preview repository');
   }
 });
 
 app.post('/api/rooms/import-github', requireAuth, async (req: AuthenticatedRequest, res) => {
   try {
-    const [existingCount, quotaInfo] = await Promise.all([
+    const [existingCount, quotaInfo, settings] = await Promise.all([
       RoomModel.countDocuments({ createdBy: req.user!.userId }),
-      ensureUserReferralAndLimit(req.user!.userId)
+      ensureUserReferralAndLimit(req.user!.userId),
+      getSystemSettings()
     ]);
-    if (existingCount >= quotaInfo.limit) {
+    if (settings.maintenanceMode && !quotaInfo.isAdmin) {
+      res.status(503).json({ error: 'CoSync is currently in maintenance mode.', maintenanceMode: true });
+      return;
+    }
+    if (settings.pauseRoomCreation && !quotaInfo.isAdmin) {
+      res.status(403).json({ error: 'Creating new workspaces is temporarily paused.' });
+      return;
+    }
+    if (!quotaInfo.isPlus && existingCount >= quotaInfo.limit) {
       res.status(403).json({ error: `Workspace limit reached. Maximum ${quotaInfo.limit} workspaces allowed.` });
       return;
     }
@@ -684,7 +1146,7 @@ app.post('/api/rooms/import-github', requireAuth, async (req: AuthenticatedReque
           keptFolders.push({ path: item.path });
         }
       } else if (item.type === 'blob') {
-        if (shouldSkipGitHubPath(item.path, item.size)) {
+        if (shouldSkipGitHubPath(item.path, item.size, quotaInfo.totalStorageLimitBytes)) {
           skippedCount += 1;
         } else {
           const itemSize = item.size || 0;
@@ -694,8 +1156,15 @@ app.post('/api/rooms/import-github', requireAuth, async (req: AuthenticatedReque
       }
     }
 
-    if (totalBytes > MAX_IMPORT_BYTES) {
-      res.status(413).json({ error: 'Repository import exceeds the 10 MB limit.' });
+    const importLimitErr = await checkWorkspaceImportLimits(
+      req.user!.userId,
+      null,
+      totalBytes,
+      quotaInfo.isPlus,
+      quotaInfo.limits
+    );
+    if (importLimitErr) {
+      res.status(413).json({ error: importLimitErr });
       return;
     }
 
@@ -759,7 +1228,7 @@ app.post('/api/rooms/import-github', requireAuth, async (req: AuthenticatedReque
     });
   } catch (error) {
     console.error('GitHub import error:', error);
-    res.status(500).json({ error: error instanceof Error ? error.message : 'Failed to import repository' });
+    handleGithubRouteError(res, error, 'Failed to import repository');
   }
 });
 
@@ -783,7 +1252,10 @@ app.get('/api/room/:roomId/git-status', requireAuth, async (req: AuthenticatedRe
 
     const user = await UserModel.findById(req.user!.userId).select('githubAccessToken');
     if (!user?.githubAccessToken) {
-      res.status(400).json({ error: 'GitHub not connected' });
+      res.status(401).json({
+        error: 'GitHub account is not connected. Reconnect GitHub to sync changes.',
+        needsReconnect: true
+      });
       return;
     }
 
@@ -882,7 +1354,7 @@ app.get('/api/room/:roomId/git-status', requireAuth, async (req: AuthenticatedRe
     });
   } catch (error) {
     console.error('Git status error:', error);
-    res.status(500).json({ error: error instanceof Error ? error.message : 'Failed to load git status' });
+    handleGithubRouteError(res, error, 'Failed to load git status');
   }
 });
 
@@ -906,7 +1378,10 @@ app.post('/api/room/:roomId/pull-github', requireAuth, async (req: Authenticated
 
     const user = await UserModel.findById(req.user!.userId).select('githubAccessToken');
     if (!user?.githubAccessToken) {
-      res.status(400).json({ error: 'GitHub not connected' });
+      res.status(401).json({
+        error: 'GitHub account is not connected. Reconnect GitHub to sync changes.',
+        needsReconnect: true
+      });
       return;
     }
 
@@ -923,6 +1398,7 @@ app.post('/api/room/:roomId/pull-github', requireAuth, async (req: Authenticated
       user.githubAccessToken
     );
 
+    const quotaInfo = await ensureUserReferralAndLimit(req.user!.userId);
     const allItems: Array<{ path: string; type: string; sha: string; size?: number }> = treeData.tree || [];
     const keptFolders: Array<{ path: string }> = [];
     const keptBlobs: Array<{ path: string; sha: string; size: number }> = [];
@@ -933,14 +1409,22 @@ app.post('/api/room/:roomId/pull-github', requireAuth, async (req: Authenticated
         if (!item.path.split('/').some((p) => IGNORED_EXACT_NAMES.has(p))) {
           keptFolders.push({ path: item.path });
         }
-      } else if (item.type === 'blob' && !shouldSkipGitHubPath(item.path, item.size)) {
-        totalBytes += item.size || 0;
-        keptBlobs.push({ path: item.path, sha: item.sha, size: item.size || 0 });
+      } else if (item.type === 'blob' && !shouldSkipGitHubPath(item.path, item.size, quotaInfo.totalStorageLimitBytes)) {
+        const itemSize = item.size || 0;
+        totalBytes += itemSize;
+        keptBlobs.push({ path: item.path, sha: item.sha, size: itemSize });
       }
     }
 
-    if (totalBytes > MAX_IMPORT_BYTES) {
-      res.status(413).json({ error: 'Repository exceeds the 10 MB limit.' });
+    const pullLimitErr = await checkWorkspaceImportLimits(
+      req.user!.userId,
+      roomId,
+      totalBytes,
+      quotaInfo.isPlus,
+      quotaInfo.limits
+    );
+    if (pullLimitErr) {
+      res.status(413).json({ error: pullLimitErr });
       return;
     }
 
@@ -991,16 +1475,18 @@ app.post('/api/room/:roomId/pull-github', requireAuth, async (req: Authenticated
     res.json({ files: room.files, branch });
   } catch (error) {
     console.error('Git pull error:', error);
-    res.status(500).json({ error: error instanceof Error ? error.message : 'Failed to pull from GitHub' });
+    handleGithubRouteError(res, error, 'Failed to pull from GitHub');
   }
 });
 
 app.post('/api/room/:roomId/push-github', requireAuth, async (req: AuthenticatedRequest, res) => {
   try {
     const roomId = Array.isArray(req.params.roomId) ? req.params.roomId[0] : req.params.roomId;
-    const commitMessage = typeof req.body?.commitMessage === 'string' && req.body.commitMessage.trim()
-      ? req.body.commitMessage.trim()
-      : 'Update from CoSync';
+    const commitMessage = typeof req.body?.commitMessage === 'string' ? req.body.commitMessage.trim() : '';
+    if (!commitMessage) {
+      res.status(400).json({ error: 'Commit message is required' });
+      return;
+    }
 
     const room = await RoomModel.findOne({ roomId });
     if (!room) {
@@ -1019,7 +1505,7 @@ app.post('/api/room/:roomId/push-github', requireAuth, async (req: Authenticated
 
     const user = await UserModel.findById(req.user!.userId).select('githubAccessToken');
     if (!user?.githubAccessToken) {
-      res.status(400).json({ error: 'Connect your GitHub account from the Dashboard first' });
+      res.status(401).json({ error: 'Reconnect GitHub from the Dashboard before pushing commits.', needsReconnect: true });
       return;
     }
 
@@ -1033,15 +1519,32 @@ app.post('/api/room/:roomId/push-github', requireAuth, async (req: Authenticated
     );
     const latestCommitSha = refData.object.sha;
 
-    const commitData = await githubFetch(
-      `https://api.github.com/repos/${repo}/git/commits/${latestCommitSha}`,
-      token
-    );
+    const [commitData, remoteTreeData] = await Promise.all([
+      githubFetch(`https://api.github.com/repos/${repo}/git/commits/${latestCommitSha}`, token),
+      githubFetch(`https://api.github.com/repos/${repo}/git/trees/${encodeURIComponent(branch)}?recursive=1`, token)
+    ]);
     const baseTreeSha = commitData.tree.sha;
 
     const editableFiles = room.files.filter((f) => f.type !== 'folder');
     if (editableFiles.length === 0) {
       res.status(400).json({ error: 'No files to push' });
+      return;
+    }
+
+    const remoteBlobMap = new Map<string, string>();
+    for (const item of (remoteTreeData.tree || []) as Array<{ path: string; type: string; sha: string }>) {
+      if (item.type === 'blob') {
+        remoteBlobMap.set(item.path, item.sha);
+      }
+    }
+
+    const hasChanges = editableFiles.some((file) => {
+      const remoteSha = remoteBlobMap.get(file.name);
+      if (!remoteSha) return true;
+      return computeGitBlobSha(file.content || '') !== remoteSha;
+    });
+    if (!hasChanges) {
+      res.status(400).json({ error: 'No changes to push' });
       return;
     }
 
@@ -1118,17 +1621,26 @@ app.post('/api/room/:roomId/push-github', requireAuth, async (req: Authenticated
     });
   } catch (error) {
     console.error('GitHub push error:', error);
-    res.status(500).json({ error: error instanceof Error ? error.message : 'Failed to push to GitHub' });
+    handleGithubRouteError(res, error, 'Failed to push to GitHub');
   }
 });
 
 app.post('/api/rooms/sample', requireAuth, async (req: AuthenticatedRequest, res) => {
   try {
-    const [existingCount, quotaInfo] = await Promise.all([
+    const [existingCount, quotaInfo, settings] = await Promise.all([
       RoomModel.countDocuments({ createdBy: req.user!.userId }),
-      ensureUserReferralAndLimit(req.user!.userId)
+      ensureUserReferralAndLimit(req.user!.userId),
+      getSystemSettings()
     ]);
-    if (existingCount >= quotaInfo.limit) {
+    if (settings.maintenanceMode && !quotaInfo.isAdmin) {
+      res.status(503).json({ error: 'CoSync is currently in maintenance mode.', maintenanceMode: true });
+      return;
+    }
+    if (settings.pauseRoomCreation && !quotaInfo.isAdmin) {
+      res.status(403).json({ error: 'Creating new workspaces is temporarily paused.' });
+      return;
+    }
+    if (!quotaInfo.isPlus && existingCount >= quotaInfo.limit) {
       res.status(403).json({ error: `Workspace limit reached. Maximum ${quotaInfo.limit} workspaces allowed.` });
       return;
     }
@@ -1156,11 +1668,20 @@ app.post('/api/rooms/sample', requireAuth, async (req: AuthenticatedRequest, res
 
 app.post('/api/rooms', requireAuth, async (req: AuthenticatedRequest, res) => {
   try {
-    const [existingCount, quotaInfo] = await Promise.all([
+    const [existingCount, quotaInfo, settings] = await Promise.all([
       RoomModel.countDocuments({ createdBy: req.user!.userId }),
-      ensureUserReferralAndLimit(req.user!.userId)
+      ensureUserReferralAndLimit(req.user!.userId),
+      getSystemSettings()
     ]);
-    if (existingCount >= quotaInfo.limit) {
+    if (settings.maintenanceMode && !quotaInfo.isAdmin) {
+      res.status(503).json({ error: 'CoSync is currently in maintenance mode.', maintenanceMode: true });
+      return;
+    }
+    if (settings.pauseRoomCreation && !quotaInfo.isAdmin) {
+      res.status(403).json({ error: 'Creating new workspaces is temporarily paused.' });
+      return;
+    }
+    if (!quotaInfo.isPlus && existingCount >= quotaInfo.limit) {
       res.status(403).json({ error: `Workspace limit reached. Maximum ${quotaInfo.limit} workspaces allowed.` });
       return;
     }
@@ -1185,10 +1706,8 @@ app.post('/api/rooms', requireAuth, async (req: AuthenticatedRequest, res) => {
       if (!cleanPath) continue;
       const itemType = item.type === 'folder' ? 'folder' : 'file';
       const content = itemType === 'folder' || typeof item.content !== 'string' ? '' : item.content;
-      totalBytes += Buffer.byteLength(content, 'utf8');
-      if (totalBytes > MAX_IMPORT_BYTES) {
-        res.status(413).json({ error: 'Workspace files exceed the 10 MB limit.' });
-        return;
+      if (itemType === 'file') {
+        totalBytes += Buffer.byteLength(content, 'utf8');
       }
       sanitizedFiles.push({
         id: crypto.randomUUID(),
@@ -1197,6 +1716,18 @@ app.post('/api/rooms', requireAuth, async (req: AuthenticatedRequest, res) => {
         language: itemType === 'folder' ? 'text' : detectLanguage(cleanPath),
         content
       });
+    }
+
+    const createLimitErr = await checkWorkspaceImportLimits(
+      req.user!.userId,
+      null,
+      totalBytes,
+      quotaInfo.isPlus,
+      quotaInfo.limits
+    );
+    if (createLimitErr) {
+      res.status(413).json({ error: createLimitErr });
+      return;
     }
 
     const roomId = crypto.randomUUID();
@@ -1219,11 +1750,20 @@ app.post('/api/rooms', requireAuth, async (req: AuthenticatedRequest, res) => {
 
 app.post('/api/rooms/:roomId/duplicate', requireAuth, async (req: AuthenticatedRequest, res) => {
   try {
-    const [existingCount, quotaInfo] = await Promise.all([
+    const [existingCount, quotaInfo, settings] = await Promise.all([
       RoomModel.countDocuments({ createdBy: req.user!.userId }),
-      ensureUserReferralAndLimit(req.user!.userId)
+      ensureUserReferralAndLimit(req.user!.userId),
+      getSystemSettings()
     ]);
-    if (existingCount >= quotaInfo.limit) {
+    if (settings.maintenanceMode && !quotaInfo.isAdmin) {
+      res.status(503).json({ error: 'CoSync is currently in maintenance mode.', maintenanceMode: true });
+      return;
+    }
+    if (settings.pauseRoomCreation && !quotaInfo.isAdmin) {
+      res.status(403).json({ error: 'Creating new workspaces is temporarily paused.' });
+      return;
+    }
+    if (!quotaInfo.isPlus && existingCount >= quotaInfo.limit) {
       res.status(403).json({ error: `Workspace limit reached. Maximum ${quotaInfo.limit} workspaces allowed.` });
       return;
     }
@@ -1232,6 +1772,18 @@ app.post('/api/rooms/:roomId/duplicate', requireAuth, async (req: AuthenticatedR
     const source = await RoomModel.findOne({ roomId, createdBy: req.user!.userId });
     if (!source) {
       res.status(404).json({ error: 'Workspace not found' });
+      return;
+    }
+
+    const dupLimitErr = await checkWorkspaceImportLimits(
+      req.user!.userId,
+      null,
+      getRoomTotalBytes(source.files),
+      quotaInfo.isPlus,
+      quotaInfo.limits
+    );
+    if (dupLimitErr) {
+      res.status(413).json({ error: dupLimitErr });
       return;
     }
 
@@ -1362,8 +1914,13 @@ app.delete('/api/rooms/:roomId', requireAuth, async (req: AuthenticatedRequest, 
 
 app.get('/api/room/:roomId', requireAuth, async (req: AuthenticatedRequest, res) => {
   try {
+    const settings = await getSystemSettings();
+    if (settings.maintenanceMode && !req.user!.isAdmin) {
+      res.status(503).json({ error: 'CoSync is currently in maintenance mode.', maintenanceMode: true });
+      return;
+    }
     const roomId = Array.isArray(req.params.roomId) ? req.params.roomId[0] : req.params.roomId;
-    const room = await RoomModel.findOne({ roomId });
+    const room = await RoomModel.findOne({ roomId }).populate('createdBy', 'name');
 
     if (!room) {
       res.status(404).json({ error: 'Workspace not found or you do not have access.' });
@@ -1376,13 +1933,28 @@ app.get('/api/room/:roomId', requireAuth, async (req: AuthenticatedRequest, res)
       return;
     }
 
+    if (access.isAdminView && req.query.adminView === '1') {
+      await recordAuditLog(
+        req.user!,
+        'admin_inspect_workspace',
+        'workspace',
+        room.roomId,
+        room.name || 'Untitled Workspace',
+        'Opened workspace in read-only admin view'
+      );
+    }
+
+    const ownerDoc = room.createdBy as unknown as { _id?: mongoose.Types.ObjectId; name?: string } | null;
+
     res.json({
       roomId: room.roomId,
       name: room.name,
+      ownerName: ownerDoc?.name || 'Workspace owner',
       githubRepo: room.githubRepo,
       githubBranch: room.githubBranch,
       files: room.files,
       isOwner: access.isOwner,
+      isAdminView: access.isAdminView,
       userRole: access.role,
       shareVisibility: room.shareVisibility || 'signed-in',
       shareRole: room.shareRole || 'editor',
@@ -1424,9 +1996,19 @@ app.post('/api/room/:roomId/files', requireAuth, async (req: AuthenticatedReques
     }
 
     const initialContent = itemType === 'folder' || typeof req.body?.content !== 'string' ? '' : req.body.content;
-    const nextTotalBytes = getRoomTotalBytes(room.files) + Buffer.byteLength(initialContent, 'utf8');
-    if (nextTotalBytes > MAX_IMPORT_BYTES) {
-      res.status(413).json({ error: 'Workspace size cannot exceed 10 MB' });
+    const fileBytes = Buffer.byteLength(initialContent, 'utf8');
+    const nextTotalBytes = getRoomTotalBytes(room.files) + fileBytes;
+    const ownerId = getRoomCreatorId(room.createdBy) || req.user!.userId;
+    const ownerQuota = await ensureUserReferralAndLimit(ownerId);
+    const fileLimitErr = await checkWorkspaceImportLimits(
+      ownerId,
+      roomId,
+      nextTotalBytes,
+      ownerQuota.isPlus,
+      ownerQuota.limits
+    );
+    if (fileLimitErr) {
+      res.status(413).json({ error: fileLimitErr });
       return;
     }
 
@@ -1610,7 +2192,45 @@ interface UserData {
 }
 
 const rooms = new Map<string, Map<WebSocket, UserData>>();
+const socketUserIds = new Map<WebSocket, string>();
 const pendingSaves = new Map<string, { timer: NodeJS.Timeout; roomId: string; fileId: string; content: string }>();
+
+const disconnectUserSockets = (targetUserId: string, reason = 'Your account has been suspended by an administrator.') => {
+  rooms.forEach((roomClients, roomId) => {
+    let removed = false;
+    roomClients.forEach((userData, client) => {
+      if (socketUserIds.get(client) === targetUserId) {
+        removed = true;
+        if (client.readyState === WebSocket.OPEN) {
+          client.send(JSON.stringify({ type: 'room_error', error: reason }));
+        }
+        client.close();
+      }
+    });
+    if (removed) {
+      broadcastRoomUsers(roomId);
+    }
+  });
+};
+
+const closeRoomSockets = (roomId: string, reason = 'Workspace removed by an administrator.') => {
+  const roomClients = rooms.get(roomId);
+  if (!roomClients) return;
+  roomClients.forEach((_, client) => {
+    if (client.readyState === WebSocket.OPEN) {
+      client.send(JSON.stringify({ type: 'room_error', error: reason }));
+    }
+    client.close();
+  });
+  for (const saveKey of Array.from(pendingSaves.keys())) {
+    if (saveKey.startsWith(`${roomId}:`)) {
+      const entry = pendingSaves.get(saveKey);
+      if (entry) clearTimeout(entry.timer);
+      pendingSaves.delete(saveKey);
+    }
+  }
+  rooms.delete(roomId);
+};
 
 const flushFileSave = async (saveKey: string) => {
   const entry = pendingSaves.get(saveKey);
@@ -1640,7 +2260,7 @@ const flushFileSave = async (saveKey: string) => {
 };
 
 const getRandomColor = () => {
-  const colors = ['#e06c75', '#98c379', '#d19a66', '#61afef', '#c678dd', '#56b6c2'];
+  const colors = ['#6366F1', '#818CF8', '#38BDF8', '#34D399', '#A78BFA', '#2DD4BF'];
   return colors[Math.floor(Math.random() * colors.length)];
 };
 
@@ -1674,6 +2294,643 @@ const broadcastFilesSync = (roomId: string, files: unknown) => {
   });
 };
 
+app.get('/api/admin/overview', requireAuth, requireAdmin, async (req: AuthenticatedRequest, res) => {
+  try {
+    const now = new Date();
+    const startOfToday = new Date(now);
+    startOfToday.setHours(0, 0, 0, 0);
+    const sevenDaysAgo = new Date(now.getTime() - 7 * 24 * 60 * 60 * 1000);
+    const thirtyDaysAgo = new Date(now.getTime() - 30 * 24 * 60 * 60 * 1000);
+    const fourteenDaysAgo = new Date(startOfToday.getTime() - 13 * 24 * 60 * 60 * 1000);
+    const oneDayAgo = new Date(now.getTime() - 24 * 60 * 60 * 1000);
+
+    const [
+      allUsers,
+      allRooms,
+      settings,
+      recentAuditCount
+    ] = await Promise.all([
+      UserModel.find().select('email role isSuspended githubAccessToken createdAt lastActiveAt'),
+      RoomModel.find().select('roomId name files createdAt updatedAt'),
+      getSystemSettings(),
+      AuditLogModel.countDocuments({ createdAt: { $gte: sevenDaysAgo } })
+    ]);
+
+    const limits = getEffectiveLimits(settings);
+    let adminsCount = 0;
+    let newUsersToday = 0;
+    let newUsers7d = 0;
+    let newUsers30d = 0;
+    let githubConnectedUsers = 0;
+    let suspendedUsers = 0;
+    let activeUsers24h = 0;
+
+    const dayBuckets = new Map<string, { label: string; users: number; workspaces: number }>();
+    for (let i = 0; i < 14; i++) {
+      const d = new Date(fourteenDaysAgo.getTime() + i * 24 * 60 * 60 * 1000);
+      const key = d.toISOString().slice(0, 10);
+      const label = d.toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
+      dayBuckets.set(key, { label, users: 0, workspaces: 0 });
+    }
+
+    for (const u of allUsers) {
+      if (isAdminRecord(u)) adminsCount += 1;
+      if (u.githubAccessToken) githubConnectedUsers += 1;
+      if (u.isSuspended) suspendedUsers += 1;
+      const createdAt = u.get('createdAt') ? new Date(u.get('createdAt')) : null;
+      if (createdAt) {
+        if (createdAt >= startOfToday) newUsersToday += 1;
+        if (createdAt >= sevenDaysAgo) newUsers7d += 1;
+        if (createdAt >= thirtyDaysAgo) newUsers30d += 1;
+        const bKey = createdAt.toISOString().slice(0, 10);
+        const bucket = dayBuckets.get(bKey);
+        if (bucket) bucket.users += 1;
+      }
+      const lastActive = u.lastActiveAt ? new Date(u.lastActiveAt) : createdAt;
+      if (lastActive && lastActive >= oneDayAgo) activeUsers24h += 1;
+    }
+
+    let totalStorageBytes = 0;
+    let newWorkspaces7d = 0;
+    const roomNameMap = new Map<string, string>();
+    for (const r of allRooms) {
+      roomNameMap.set(r.roomId, r.name || 'Untitled Workspace');
+      totalStorageBytes += getRoomTotalBytes(r.files);
+      const createdAt = r.get('createdAt') ? new Date(r.get('createdAt')) : null;
+      if (createdAt) {
+        if (createdAt >= sevenDaysAgo) newWorkspaces7d += 1;
+        const bKey = createdAt.toISOString().slice(0, 10);
+        const bucket = dayBuckets.get(bKey);
+        if (bucket) bucket.workspaces += 1;
+      }
+    }
+
+    let liveOnlineUsers = 0;
+    const liveRooms: Array<{ roomId: string; name: string; activeUsersCount: number; userNames: string[] }> = [];
+    rooms.forEach((clients, activeRoomId) => {
+      if (clients.size > 0) {
+        liveOnlineUsers += clients.size;
+        liveRooms.push({
+          roomId: activeRoomId,
+          name: roomNameMap.get(activeRoomId) || 'Workspace',
+          activeUsersCount: clients.size,
+          userNames: Array.from(clients.values()).map((u) => u.name)
+        });
+      }
+    });
+
+    const expiresAt = settings.announcementExpiresAt ? new Date(settings.announcementExpiresAt) : null;
+    res.json({
+      stats: {
+        totalUsers: allUsers.length,
+        adminsCount,
+        totalWorkspaces: allRooms.length,
+        totalStorageBytes,
+        newUsersToday,
+        newUsers7d,
+        newUsers30d,
+        newWorkspaces7d,
+        activeUsers24h,
+        githubConnectedUsers,
+        suspendedUsers,
+        liveRoomsCount: liveRooms.length,
+        liveOnlineUsers,
+        recentAuditCount
+      },
+      activitySeries14d: Array.from(dayBuckets.entries()).map(([date, vals]) => ({
+        date,
+        label: vals.label,
+        users: vals.users,
+        workspaces: vals.workspaces
+      })),
+      systemHealth: {
+        databaseConnected: mongoose.connection.readyState === 1,
+        websocketReady: true,
+        uptimeSeconds: Math.floor(process.uptime()),
+        generatedAt: now.toISOString()
+      },
+      liveRooms,
+      systemSettings: {
+        announcementText: settings.announcementText || '',
+        announcementType: normalizeAnnouncementStyle(settings.announcementType),
+        announcementAudience: settings.announcementAudience || 'all',
+        announcementExpiresAt: expiresAt ? expiresAt.toISOString() : null,
+        announcementHistory: (settings.announcementHistory || []).slice(-8).reverse(),
+        pauseNewSignups: Boolean(settings.pauseNewSignups),
+        pauseRoomCreation: Boolean(settings.pauseRoomCreation),
+        maintenanceMode: Boolean(settings.maintenanceMode),
+        baseWorkspaceLimit: limits.baseWorkspaceLimit,
+        maxInviteBonus: limits.maxInviteBonus,
+        freeTotalStorageMb: limits.freeTotalStorageMb,
+        plusTotalStorageMb: limits.plusTotalStorageMb
+      }
+    });
+  } catch (error) {
+    console.error('Admin overview error:', error);
+    res.status(500).json({ error: 'Failed to load admin overview' });
+  }
+});
+
+app.get('/api/admin/users', requireAuth, requireAdmin, async (req: AuthenticatedRequest, res) => {
+  try {
+    const q = typeof req.query.q === 'string' ? req.query.q.trim().toLowerCase() : '';
+    const [users, allRooms, settings] = await Promise.all([
+      UserModel.find().sort({ createdAt: -1 }).select('name email picture role plan isSuspended suspensionReason extraWorkspaceSlots githubUsername referralCode referralBonusWorkspaces createdAt lastActiveAt'),
+      RoomModel.find().select('createdBy files'),
+      getSystemSettings()
+    ]);
+    const limits = getEffectiveLimits(settings);
+
+    const roomStatsByUser = new Map<string, { count: number; bytes: number }>();
+    for (const room of allRooms) {
+      const ownerId = getRoomCreatorId(room.createdBy);
+      if (!ownerId) continue;
+      const prev = roomStatsByUser.get(ownerId) || { count: 0, bytes: 0 };
+      prev.count += 1;
+      prev.bytes += getRoomTotalBytes(room.files);
+      roomStatsByUser.set(ownerId, prev);
+    }
+
+    const mapped = users
+      .filter((u) => {
+        if (!q) return true;
+        return (
+          u.name.toLowerCase().includes(q) ||
+          u.email.toLowerCase().includes(q) ||
+          (u.githubUsername || '').toLowerCase().includes(q)
+        );
+      })
+      .map((u) => {
+        const uid = u._id.toString();
+        const stats = roomStatsByUser.get(uid) || { count: 0, bytes: 0 };
+        const adminFlag = isAdminRecord(u);
+        const plusFlag = isPlusRecord(u);
+        const bonus = Math.min(limits.maxInviteBonus, u.referralBonusWorkspaces || 0);
+        const extraSlots = Math.max(0, u.extraWorkspaceSlots || 0);
+        return {
+          id: uid,
+          name: u.name,
+          maskedEmail: maskEmailAddress(u.email),
+          picture: u.picture || '',
+          role: adminFlag ? 'admin' : 'user',
+          plan: plusFlag ? 'plus' : 'free',
+          isSuperAdmin: u.email.trim().toLowerCase() === SUPER_ADMIN_EMAIL,
+          isSuspended: Boolean(u.isSuspended),
+          suspensionReason: u.suspensionReason || '',
+          githubUsername: u.githubUsername || '',
+          referralCode: u.referralCode || '',
+          referralBonusWorkspaces: bonus,
+          extraWorkspaceSlots: extraSlots,
+          maxWorkspaces: plusFlag ? PLUS_MAX_WORKSPACES : limits.baseWorkspaceLimit + bonus + extraSlots,
+          workspaceCount: stats.count,
+          storageBytes: stats.bytes,
+          createdAt: u.get('createdAt'),
+          lastActiveAt: u.lastActiveAt || u.get('createdAt')
+        };
+      });
+
+    res.json({ users: mapped });
+  } catch (error) {
+    console.error('Admin users error:', error);
+    res.status(500).json({ error: 'Failed to load users' });
+  }
+});
+
+app.patch('/api/admin/users/:userId', requireAuth, requireAdmin, async (req: AuthenticatedRequest, res) => {
+  try {
+    const userId = Array.isArray(req.params.userId) ? req.params.userId[0] : req.params.userId;
+    if (!mongoose.Types.ObjectId.isValid(userId)) {
+      res.status(400).json({ error: 'Invalid user ID' });
+      return;
+    }
+
+    const target = await UserModel.findById(userId);
+    if (!target) {
+      res.status(404).json({ error: 'User not found' });
+      return;
+    }
+
+    const targetIsSuperAdmin = (target.email || '').trim().toLowerCase() === SUPER_ADMIN_EMAIL;
+    const isSelf = target._id.toString() === req.user!.userId;
+    const auditActions: Array<{ action: string; details: string }> = [];
+
+    if (typeof req.body?.extraWorkspaceSlots === 'number' && Number.isFinite(req.body.extraWorkspaceSlots)) {
+      const nextSlots = Math.max(0, Math.min(500, Math.floor(req.body.extraWorkspaceSlots)));
+      if (nextSlots !== (target.extraWorkspaceSlots || 0)) {
+        auditActions.push({
+          action: 'update_slots',
+          details: `Extra workspace slots changed from ${target.extraWorkspaceSlots || 0} to ${nextSlots}`
+        });
+        target.extraWorkspaceSlots = nextSlots;
+      }
+    }
+
+    if (typeof req.body?.isSuspended === 'boolean') {
+      if (targetIsSuperAdmin || isSelf) {
+        res.status(400).json({ error: 'Cannot suspend the owner or your own account' });
+        return;
+      }
+      const cleanReason = typeof req.body?.suspensionReason === 'string' ? req.body.suspensionReason.trim().slice(0, 200) : '';
+      target.isSuspended = req.body.isSuspended;
+      target.suspensionReason = req.body.isSuspended ? cleanReason : '';
+      if (target.isSuspended) {
+        const msg = cleanReason
+          ? `Your account has been suspended by an administrator. Reason: ${cleanReason}`
+          : 'Your account has been suspended by an administrator.';
+        disconnectUserSockets(target._id.toString(), msg);
+        auditActions.push({
+          action: 'suspend_user',
+          details: cleanReason ? `Suspended user: ${cleanReason}` : 'Suspended user account'
+        });
+      } else {
+        auditActions.push({
+          action: 'restore_user',
+          details: 'Restored suspended user account'
+        });
+      }
+    }
+
+    if (req.body?.role === 'user' || req.body?.role === 'admin') {
+      if (targetIsSuperAdmin && req.body.role !== 'admin') {
+        res.status(400).json({ error: 'Cannot demote the platform owner' });
+        return;
+      }
+      if (isSelf && req.body.role !== 'admin') {
+        res.status(400).json({ error: 'Cannot remove your own admin role' });
+        return;
+      }
+      if (target.role !== req.body.role) {
+        auditActions.push({
+          action: 'change_role',
+          details: `Changed role to ${req.body.role}`
+        });
+        target.role = req.body.role;
+        if (req.body.role === 'admin') {
+          target.plan = 'plus';
+        }
+      }
+    }
+
+    if (req.body?.plan === 'free' || req.body?.plan === 'plus') {
+      if (targetIsSuperAdmin && req.body.plan !== 'plus') {
+        res.status(400).json({ error: 'Cannot downgrade the platform owner' });
+        return;
+      }
+      if (target.plan !== req.body.plan) {
+        auditActions.push({
+          action: 'change_plan',
+          details: `Changed plan to ${req.body.plan === 'plus' ? 'Plus' : 'Free'}`
+        });
+        target.plan = req.body.plan;
+      }
+    }
+
+    await target.save();
+    for (const item of auditActions) {
+      await recordAuditLog(
+        req.user!,
+        item.action,
+        'user',
+        target._id.toString(),
+        `${target.name} (${maskEmailAddress(target.email)})`,
+        item.details
+      );
+    }
+
+    res.json({
+      success: true,
+      user: {
+        id: target._id.toString(),
+        role: isAdminRecord(target) ? 'admin' : 'user',
+        plan: isPlusRecord(target) ? 'plus' : 'free',
+        isSuspended: Boolean(target.isSuspended),
+        suspensionReason: target.suspensionReason || '',
+        extraWorkspaceSlots: Math.max(0, target.extraWorkspaceSlots || 0)
+      }
+    });
+  } catch (error) {
+    console.error('Admin update user error:', error);
+    res.status(500).json({ error: 'Failed to update user' });
+  }
+});
+
+app.get('/api/admin/workspaces', requireAuth, requireAdmin, async (req: AuthenticatedRequest, res) => {
+  try {
+    const q = typeof req.query.q === 'string' ? req.query.q.trim().toLowerCase() : '';
+    const allRooms = await RoomModel.find()
+      .sort({ lastEditedAt: -1, updatedAt: -1 })
+      .populate('createdBy', 'name email picture');
+
+    const mapped = allRooms
+      .map((room) => {
+        const ownerDoc = room.createdBy as unknown as { _id?: mongoose.Types.ObjectId; name?: string; email?: string; picture?: string } | null;
+        const liveClients = rooms.get(room.roomId);
+        const name = room.name || 'Untitled Workspace';
+        const fileCount = room.files.filter((f) => f.type !== 'folder').length;
+        const totalBytes = getRoomTotalBytes(room.files);
+        const isTestLike =
+          name.trim().length <= 2 ||
+          /^untitled/i.test(name.trim()) ||
+          /^test/i.test(name.trim()) ||
+          fileCount === 0;
+        return {
+          roomId: room.roomId,
+          shortId: room.roomId.slice(0, 8),
+          name,
+          ownerId: ownerDoc?._id?.toString() || '',
+          ownerName: ownerDoc?.name || 'Unknown',
+          maskedOwnerEmail: ownerDoc?.email ? maskEmailAddress(ownerDoc.email) : '—',
+          ownerPicture: ownerDoc?.picture || '',
+          fileCount,
+          totalBytes,
+          isTestLike,
+          githubRepo: room.githubRepo || '',
+          githubBranch: room.githubBranch || '',
+          shareVisibility: room.shareVisibility || 'signed-in',
+          shareRole: room.shareRole || 'editor',
+          liveUsersCount: liveClients ? liveClients.size : 0,
+          updatedAt: room.lastEditedAt || room.updatedAt,
+          createdAt: room.get('createdAt')
+        };
+      })
+      .filter((ws) => {
+        if (!q) return true;
+        return (
+          ws.name.toLowerCase().includes(q) ||
+          ws.roomId.toLowerCase().includes(q) ||
+          ws.ownerName.toLowerCase().includes(q) ||
+          ws.maskedOwnerEmail.toLowerCase().includes(q) ||
+          ws.githubRepo.toLowerCase().includes(q)
+        );
+      });
+
+    res.json({ workspaces: mapped });
+  } catch (error) {
+    console.error('Admin workspaces error:', error);
+    res.status(500).json({ error: 'Failed to load workspaces' });
+  }
+});
+
+app.patch('/api/admin/workspaces/:roomId', requireAuth, requireAdmin, async (req: AuthenticatedRequest, res) => {
+  try {
+    const roomId = Array.isArray(req.params.roomId) ? req.params.roomId[0] : req.params.roomId;
+    const updates: Record<string, unknown> = {};
+    if (req.body?.shareVisibility === 'signed-in' || req.body?.shareVisibility === 'invited') {
+      updates.shareVisibility = req.body.shareVisibility;
+    }
+    if (req.body?.shareRole === 'editor' || req.body?.shareRole === 'viewer') {
+      updates.shareRole = req.body.shareRole;
+    }
+    if (Array.isArray(req.body?.invitedEmails)) {
+      updates.invitedEmails = req.body.invitedEmails;
+    }
+
+    const updated = await RoomModel.findOneAndUpdate({ roomId }, { $set: updates }, { new: true });
+    if (!updated) {
+      res.status(404).json({ error: 'Workspace not found' });
+      return;
+    }
+    const isLocked = updated.shareVisibility === 'invited' && updated.shareRole === 'viewer';
+    await recordAuditLog(
+      req.user!,
+      isLocked ? 'lock_workspace' : 'unlock_workspace',
+      'workspace',
+      updated.roomId,
+      updated.name || 'Untitled Workspace',
+      `Set sharing to ${updated.shareVisibility} (${updated.shareRole})`
+    );
+    res.json({
+      success: true,
+      shareVisibility: updated.shareVisibility,
+      shareRole: updated.shareRole
+    });
+  } catch (error) {
+    console.error('Admin workspace update error:', error);
+    res.status(500).json({ error: 'Failed to update workspace' });
+  }
+});
+
+app.delete('/api/admin/workspaces/:roomId', requireAuth, requireAdmin, async (req: AuthenticatedRequest, res) => {
+  try {
+    const roomId = Array.isArray(req.params.roomId) ? req.params.roomId[0] : req.params.roomId;
+    const deleted = await RoomModel.findOneAndDelete({ roomId });
+    if (!deleted) {
+      res.status(404).json({ error: 'Workspace not found' });
+      return;
+    }
+    closeRoomSockets(roomId);
+    await recordAuditLog(
+      req.user!,
+      'delete_workspace',
+      'workspace',
+      roomId,
+      deleted.name || 'Untitled Workspace',
+      'Permanently deleted workspace and closed active sockets'
+    );
+    res.json({ success: true });
+  } catch (error) {
+    console.error('Admin workspace delete error:', error);
+    res.status(500).json({ error: 'Failed to delete workspace' });
+  }
+});
+
+app.put('/api/admin/settings', requireAuth, requireAdmin, async (req: AuthenticatedRequest, res) => {
+  try {
+    const settings = await getSystemSettings();
+    const prevAnnouncement = settings.announcementText || '';
+    const changedFields: string[] = [];
+
+    if (typeof req.body?.announcementText === 'string') {
+      const nextText = req.body.announcementText.trim().slice(0, 280);
+      if (nextText !== prevAnnouncement) changedFields.push(nextText ? 'announcement updated' : 'announcement cleared');
+      settings.announcementText = nextText;
+    }
+    if (typeof req.body?.announcementType === 'string') {
+      settings.announcementType = normalizeAnnouncementStyle(req.body.announcementType);
+    }
+    if (req.body?.announcementAudience === 'all' || req.body?.announcementAudience === 'free' || req.body?.announcementAudience === 'admins') {
+      settings.announcementAudience = req.body.announcementAudience;
+    }
+    if (req.body?.announcementExpiresAt !== undefined) {
+      settings.announcementExpiresAt = req.body.announcementExpiresAt ? new Date(req.body.announcementExpiresAt) : null;
+    }
+
+    if ((settings.announcementText || '').trim() && settings.announcementText !== prevAnnouncement) {
+      const currentHistory: unknown[] = Array.isArray(settings.announcementHistory) ? [...settings.announcementHistory] : [];
+      currentHistory.push({
+        text: settings.announcementText,
+        style: normalizeAnnouncementStyle(settings.announcementType),
+        audience: settings.announcementAudience || 'all',
+        expiresAt: settings.announcementExpiresAt || null,
+        authorName: req.user!.name,
+        authorEmail: maskEmailAddress(req.user!.email),
+        createdAt: new Date()
+      });
+      settings.set('announcementHistory', currentHistory.slice(-20));
+    }
+
+    if (typeof req.body?.pauseNewSignups === 'boolean' && req.body.pauseNewSignups !== settings.pauseNewSignups) {
+      settings.pauseNewSignups = req.body.pauseNewSignups;
+      changedFields.push(`pauseNewSignups=${req.body.pauseNewSignups}`);
+    }
+    if (typeof req.body?.pauseRoomCreation === 'boolean' && req.body.pauseRoomCreation !== settings.pauseRoomCreation) {
+      settings.pauseRoomCreation = req.body.pauseRoomCreation;
+      changedFields.push(`pauseRoomCreation=${req.body.pauseRoomCreation}`);
+    }
+    if (typeof req.body?.maintenanceMode === 'boolean' && req.body.maintenanceMode !== settings.maintenanceMode) {
+      settings.maintenanceMode = req.body.maintenanceMode;
+      changedFields.push(`maintenanceMode=${req.body.maintenanceMode}`);
+    }
+
+    if (typeof req.body?.baseWorkspaceLimit === 'number' && Number.isFinite(req.body.baseWorkspaceLimit)) {
+      settings.baseWorkspaceLimit = Math.max(1, Math.min(20, Math.floor(req.body.baseWorkspaceLimit)));
+      changedFields.push(`baseWorkspaceLimit=${settings.baseWorkspaceLimit}`);
+    }
+    if (typeof req.body?.maxInviteBonus === 'number' && Number.isFinite(req.body.maxInviteBonus)) {
+      settings.maxInviteBonus = Math.max(0, Math.min(10, Math.floor(req.body.maxInviteBonus)));
+      changedFields.push(`maxInviteBonus=${settings.maxInviteBonus}`);
+    }
+    if (typeof req.body?.freeTotalStorageMb === 'number' && Number.isFinite(req.body.freeTotalStorageMb)) {
+      settings.freeTotalStorageMb = Math.max(1, Math.min(500, Math.floor(req.body.freeTotalStorageMb)));
+      changedFields.push(`freeTotalStorageMb=${settings.freeTotalStorageMb}`);
+    }
+    if (typeof req.body?.plusTotalStorageMb === 'number' && Number.isFinite(req.body.plusTotalStorageMb)) {
+      settings.plusTotalStorageMb = Math.max(settings.freeTotalStorageMb || 10, Math.min(5000, Math.floor(req.body.plusTotalStorageMb)));
+      changedFields.push(`plusTotalStorageMb=${settings.plusTotalStorageMb}`);
+    }
+    settings.quotaTierVersion = 2;
+
+    await settings.save();
+    await recordAuditLog(
+      req.user!,
+      changedFields.some((c) => c.startsWith('announcement')) ? 'update_announcement' : 'update_settings',
+      'system',
+      'global',
+      'Platform Settings',
+      changedFields.join(', ') || 'Updated configuration'
+    );
+
+    const limits = getEffectiveLimits(settings);
+    const expiresAt = settings.announcementExpiresAt ? new Date(settings.announcementExpiresAt) : null;
+    res.json({
+      systemSettings: {
+        announcementText: settings.announcementText || '',
+        announcementType: normalizeAnnouncementStyle(settings.announcementType),
+        announcementAudience: settings.announcementAudience || 'all',
+        announcementExpiresAt: expiresAt ? expiresAt.toISOString() : null,
+        announcementHistory: (settings.announcementHistory || []).slice(-8).reverse(),
+        pauseNewSignups: Boolean(settings.pauseNewSignups),
+        pauseRoomCreation: Boolean(settings.pauseRoomCreation),
+        maintenanceMode: Boolean(settings.maintenanceMode),
+        baseWorkspaceLimit: limits.baseWorkspaceLimit,
+        maxInviteBonus: limits.maxInviteBonus,
+        freeTotalStorageMb: limits.freeTotalStorageMb,
+        plusTotalStorageMb: limits.plusTotalStorageMb
+      }
+    });
+  } catch (error) {
+    console.error('Admin settings error:', error);
+    res.status(500).json({ error: 'Failed to save system settings' });
+  }
+});
+
+app.post('/api/admin/audit/reveal-email', requireAuth, requireAdmin, async (req: AuthenticatedRequest, res) => {
+  try {
+    const targetType = req.body?.targetType === 'workspace' ? 'workspace' : 'user';
+    const targetId = typeof req.body?.targetId === 'string' ? req.body.targetId.trim() : '';
+    if (!targetId) {
+      res.status(400).json({ error: 'Target ID is required' });
+      return;
+    }
+
+    let email = '';
+    let label = targetId;
+
+    if (targetType === 'user') {
+      if (!mongoose.Types.ObjectId.isValid(targetId)) {
+        res.status(400).json({ error: 'Invalid user ID' });
+        return;
+      }
+      const targetUser = await UserModel.findById(targetId).select('name email');
+      if (!targetUser) {
+        res.status(404).json({ error: 'User not found' });
+        return;
+      }
+      email = targetUser.email;
+      label = targetUser.name;
+    } else {
+      const room = await RoomModel.findOne({ roomId: targetId }).populate('createdBy', 'name email');
+      if (!room) {
+        res.status(404).json({ error: 'Workspace not found' });
+        return;
+      }
+      const ownerDoc = room.createdBy as unknown as { name?: string; email?: string } | null;
+      email = ownerDoc?.email || '';
+      label = `${room.name || 'Untitled'} (${ownerDoc?.name || 'Owner'})`;
+    }
+
+    await recordAuditLog(
+      req.user!,
+      'reveal_email',
+      targetType,
+      targetId,
+      label,
+      `Revealed unmasked email address (${maskEmailAddress(email)})`
+    );
+
+    res.json({ email });
+  } catch (error) {
+    console.error('Audit reveal email error:', error);
+    res.status(500).json({ error: 'Failed to reveal email' });
+  }
+});
+
+app.get('/api/admin/audit-logs', requireAuth, requireAdmin, async (req: AuthenticatedRequest, res) => {
+  try {
+    const page = Math.max(1, Number(req.query.page) || 1);
+    const limit = Math.max(5, Math.min(50, Number(req.query.limit) || 25));
+    const action = typeof req.query.action === 'string' ? req.query.action.trim() : '';
+    const q = typeof req.query.q === 'string' ? req.query.q.trim() : '';
+
+    const filter: Record<string, unknown> = {};
+    if (action && action !== 'all') {
+      filter.action = action;
+    }
+    if (q) {
+      const rx = new RegExp(escapeRegex(q), 'i');
+      filter.$or = [{ actorName: rx }, { actorEmail: rx }, { targetLabel: rx }, { details: rx }];
+    }
+
+    const [total, logs] = await Promise.all([
+      AuditLogModel.countDocuments(filter),
+      AuditLogModel.find(filter)
+        .sort({ createdAt: -1 })
+        .skip((page - 1) * limit)
+        .limit(limit)
+    ]);
+
+    res.json({
+      logs: logs.map((l) => ({
+        id: l._id.toString(),
+        actorName: l.actorName,
+        actorEmail: maskEmailAddress(l.actorEmail),
+        action: l.action,
+        targetType: l.targetType,
+        targetId: l.targetId,
+        targetLabel: l.targetLabel,
+        details: l.details,
+        createdAt: l.get('createdAt')
+      })),
+      total,
+      page,
+      totalPages: Math.max(1, Math.ceil(total / limit))
+    });
+  } catch (error) {
+    console.error('Audit logs error:', error);
+    res.status(500).json({ error: 'Failed to load audit logs' });
+  }
+});
+
 wss.on('connection', (ws) => {
   let currentRoom = '';
 
@@ -1681,27 +2938,69 @@ wss.on('connection', (ws) => {
     const data = JSON.parse(messageAsString.toString());
 
     if (data.type === 'join') {
-      currentRoom = data.roomId;
+      currentRoom = typeof data.roomId === 'string' ? data.roomId.trim() : '';
+      if (!currentRoom) {
+        ws.close();
+        return;
+      }
       let userName = data.userName || 'User';
       let userPicture = data.userPicture || '';
       let role: 'editor' | 'viewer' = 'editor';
 
-      if (data.token) {
-        try {
-          const decoded = jwt.verify(data.token, JWT_SECRET) as JwtPayload;
-          userName = decoded.name || userName;
-          userPicture = decoded.picture || userPicture;
-          const roomDoc = await RoomModel.findOne({ roomId: currentRoom }).select('createdBy shareVisibility shareRole invitedEmails');
-          if (roomDoc) {
-            const access = getUserRoomAccess(roomDoc, decoded);
-            if (!access.allowed) {
-              ws.close();
-              return;
-            }
-            role = access.role;
-          }
-        } catch {
+      if (!data.token) {
+        ws.close();
+        return;
+      }
+
+      try {
+        const decoded = jwt.verify(data.token, JWT_SECRET) as JwtPayload;
+        const [dbUser, settings, roomDoc] = await Promise.all([
+          UserModel.findById(decoded.userId).select('role email isSuspended name picture'),
+          getSystemSettings(),
+          RoomModel.findOne({ roomId: currentRoom }).select('createdBy shareVisibility shareRole invitedEmails')
+        ]);
+        if (!dbUser) {
+          ws.close();
+          return;
         }
+        const adminFlag = isAdminRecord(dbUser);
+        if (dbUser.isSuspended && (dbUser.email || '').trim().toLowerCase() !== SUPER_ADMIN_EMAIL) {
+          if (ws.readyState === WebSocket.OPEN) {
+            ws.send(JSON.stringify({ type: 'room_error', error: 'Your account has been suspended.' }));
+          }
+          ws.close();
+          return;
+        }
+        if (settings.maintenanceMode && !adminFlag) {
+          if (ws.readyState === WebSocket.OPEN) {
+            ws.send(JSON.stringify({ type: 'room_error', error: 'CoSync is in maintenance mode.' }));
+          }
+          ws.close();
+          return;
+        }
+        if (!roomDoc) {
+          if (ws.readyState === WebSocket.OPEN) {
+            ws.send(JSON.stringify({ type: 'room_error', error: 'Workspace not found' }));
+          }
+          ws.close();
+          return;
+        }
+        userName = dbUser.name || decoded.name || userName;
+        userPicture = dbUser.picture || decoded.picture || userPicture;
+        const access = getUserRoomAccess(roomDoc, { ...decoded, email: dbUser.email, isAdmin: adminFlag });
+        if (!access.allowed) {
+          if (ws.readyState === WebSocket.OPEN) {
+            ws.send(JSON.stringify({ type: 'room_error', error: 'Access denied' }));
+          }
+          ws.close();
+          return;
+        }
+        socketUserIds.set(ws, dbUser._id.toString());
+        UserModel.updateOne({ _id: dbUser._id }, { $set: { lastActiveAt: new Date() } }).catch(() => {});
+        role = access.role;
+      } catch {
+        ws.close();
+        return;
       }
 
       if (!rooms.has(currentRoom)) {
@@ -1840,6 +3139,7 @@ wss.on('connection', (ws) => {
   });
 
   ws.on('close', () => {
+    socketUserIds.delete(ws);
     if (currentRoom && rooms.has(currentRoom)) {
       const roomClients = rooms.get(currentRoom)!;
       roomClients.delete(ws);

@@ -1,5 +1,5 @@
 import { useState, useEffect, useRef, useCallback } from 'react';
-import { useParams, useNavigate } from 'react-router-dom';
+import { useParams, useNavigate, useSearchParams } from 'react-router-dom';
 import { GoogleLogin } from '@react-oauth/google';
 import JSZip from 'jszip';
 import { Navbar } from '../components/Navbar';
@@ -28,6 +28,7 @@ export interface ActiveUser {
 const rawApiUrl = import.meta.env.VITE_API_URL || 'http://localhost:3003';
 const API_URL = rawApiUrl.endsWith('/') ? rawApiUrl.slice(0, -1) : rawApiUrl;
 const WS_URL = import.meta.env.VITE_WS_URL || 'ws://localhost:3003';
+const GITHUB_CLIENT_ID = import.meta.env.VITE_GITHUB_CLIENT_ID || '';
 
 const getLanguageLabel = (file: FileItem | null) => {
   if (!file) return 'No File';
@@ -87,25 +88,30 @@ const ROOM_TOUR_STEPS: TourStep[] = [
   },
   {
     target: 'tour-status',
-    title: 'Cloud Sync & Live Runner',
-    description: 'Edits save and broadcast automatically in real time. Check live collaborators, cursor position, or open the Run panel for HTML/JS previews.'
+    title: 'Live Sync & Status',
+    description: 'Edits sync automatically across collaborators. Check connection status, active teammates, and cursor position here.'
   }
 ];
 
 export const Room = () => {
   const { roomId } = useParams<{ roomId: string }>();
+  const [searchParams] = useSearchParams();
   const navigate = useNavigate();
   const { user, token, isAuthLoading, loginWithGoogle, logout } = useAuth();
   const { showToast } = useToast();
 
   const [files, setFiles] = useState<FileItem[]>([]);
   const [roomTitle, setRoomTitle] = useState<string>('Workspace');
+  const [ownerName, setOwnerName] = useState<string>('');
   const [githubRepo, setGithubRepo] = useState<string>('');
   const [githubBranch, setGithubBranch] = useState<string>('');
   const [isOwner, setIsOwner] = useState<boolean>(true);
+  const [isAdminView, setIsAdminView] = useState<boolean>(false);
   const [userRole, setUserRole] = useState<'editor' | 'viewer'>('editor');
-  const [shareVisibility, setShareVisibility] = useState<'signed-in' | 'invited'>('signed-in');
-  const [shareRole, setShareRole] = useState<'editor' | 'viewer'>('editor');
+  const [permissionsLoaded, setPermissionsLoaded] = useState<boolean>(false);
+  const [isUpdatingSharing, setIsUpdatingSharing] = useState<boolean>(false);
+  const [shareVisibility, setShareVisibility] = useState<'signed-in' | 'invited' | null>(null);
+  const [shareRole, setShareRole] = useState<'editor' | 'viewer' | null>(null);
   const [invitedEmails, setInvitedEmails] = useState<string[]>([]);
 
   const [openTabIds, setOpenTabIds] = useState<string[]>([]);
@@ -121,40 +127,41 @@ export const Room = () => {
   const [pushError, setPushError] = useState<string>('');
   const [pushSuccessUrl, setPushSuccessUrl] = useState<string>('');
   const [gitStatus, setGitStatus] = useState<GitStatusData | null>(null);
+  const [gitAuthExpired, setGitAuthExpired] = useState<boolean>(false);
+  const [githubConnected, setGithubConnected] = useState<boolean>(false);
+  const [githubUsername, setGithubUsername] = useState<string>('');
+  const [githubBranches, setGithubBranches] = useState<string[]>([]);
   const [isLoadingGitStatus, setIsLoadingGitStatus] = useState<boolean>(false);
   const [isPullingGithub, setIsPullingGithub] = useState<boolean>(false);
 
   const [deleteTarget, setDeleteTarget] = useState<FileItem | null>(null);
   const [showQuickOpen, setShowQuickOpen] = useState<boolean>(false);
   const [quickOpenQuery, setQuickOpenQuery] = useState<string>('');
+  const [quickOpenIndex, setQuickOpenIndex] = useState<number>(0);
   const [showCommandPalette, setShowCommandPalette] = useState<boolean>(false);
   const [commandQuery, setCommandQuery] = useState<string>('');
+  const [commandIndex, setCommandIndex] = useState<number>(0);
+  const [requestedSidebarTab, setRequestedSidebarTab] = useState<{ tab: 'explorer' | 'search' | 'git' | 'settings'; nonce: number } | null>(null);
   const [showShortcutsModal, setShowShortcutsModal] = useState<boolean>(false);
   const [showRoomTour, setShowRoomTour] = useState<boolean>(false);
   const [markdownPreview, setMarkdownPreview] = useState<boolean>(false);
   const [tabContextMenu, setTabContextMenu] = useState<{ x: number; y: number; fileId: string } | null>(null);
 
-  const [showConsole, setShowConsole] = useState<boolean>(false);
-  const [consoleLogs, setConsoleLogs] = useState<Array<{ level: 'log' | 'warn' | 'error'; text: string }>>([]);
-  const [previewHtmlDoc, setPreviewHtmlDoc] = useState<string>('');
-  const [runFrameKey, setRunFrameKey] = useState<number>(0);
-
   const [activeUsers, setActiveUsers] = useState<ActiveUser[]>([]);
+  const [presenceLoaded, setPresenceLoaded] = useState<boolean>(false);
   const [selfId, setSelfId] = useState<string>('');
   const [followSpeaker, setFollowSpeaker] = useState<boolean>(false);
   const [jumpRequest, setJumpRequest] = useState<{ line: number; nonce: number } | null>(null);
   const [typingByFile, setTypingByFile] = useState<Record<string, string[]>>({});
-  const [saveStatus, setSaveStatus] = useState<'saved' | 'saving'>('saved');
-  const [lastSavedAt, setLastSavedAt] = useState<number>(Date.now());
   const [connectionState, setConnectionState] = useState<'connecting' | 'connected' | 'reconnecting'>('connecting');
   const [cursorPos, setCursorPos] = useState<{ line: number; col: number }>({ line: 1, col: 1 });
   const [editorSettings, setEditorSettings] = useState<EditorSettings>(() => {
     try {
       const saved = localStorage.getItem('cosync_editor_settings');
-      if (saved) return { tabSize: 2, ...JSON.parse(saved) };
+      if (saved) return { tabSize: 2, theme: 'obsidian', ...JSON.parse(saved) };
     } catch {
     }
-    return { fontSize: 14, tabSize: 2, wordWrap: false, lineNumbers: true };
+    return { fontSize: 14, tabSize: 2, wordWrap: false, lineNumbers: true, theme: 'obsidian' };
   });
 
   const socketRef = useRef<WebSocket | null>(null);
@@ -200,19 +207,20 @@ export const Room = () => {
     return () => document.removeEventListener('mousedown', closeTabMenu);
   }, []);
 
-  useEffect(() => {
-    const onRunnerMessage = (e: MessageEvent) => {
-      if (e.data?.source === 'cosync-runner') {
-        setConsoleLogs(prev => [...prev, { level: e.data.level || 'log', text: String(e.data.text ?? '') }]);
-      }
-    };
-    window.addEventListener('message', onRunnerMessage);
-    return () => window.removeEventListener('message', onRunnerMessage);
-  }, []);
-
   const handleChangeEditorSettings = (next: EditorSettings) => {
     setEditorSettings(next);
     localStorage.setItem('cosync_editor_settings', JSON.stringify(next));
+  };
+
+  const handleConnectGithub = () => {
+    if (!GITHUB_CLIENT_ID) {
+      showToast('VITE_GITHUB_CLIENT_ID is not configured', 'error');
+      return;
+    }
+    sessionStorage.setItem('github_return_to', `${window.location.pathname}${window.location.search}`);
+    const redirectUri = `${window.location.origin}/github/callback`;
+    const url = `https://github.com/login/oauth/authorize?client_id=${encodeURIComponent(GITHUB_CLIENT_ID)}&redirect_uri=${encodeURIComponent(redirectUri)}&scope=repo`;
+    window.location.href = url;
   };
 
   const fetchGitStatus = useCallback(async () => {
@@ -223,13 +231,12 @@ export const Room = () => {
         headers: { Authorization: `Bearer ${token}` }
       });
       const data = await res.json();
-      if (res.ok) {
+      if (res.status === 401 || data.needsReconnect) {
+        setGitAuthExpired(true);
+        setGitStatus(null);
+      } else if (res.ok) {
+        setGitAuthExpired(false);
         setGitStatus(data);
-        setCommitMessage((prev) => {
-          if (prev.trim()) return prev;
-          const count = data.changedCount || 0;
-          return count > 0 ? `Update ${count} ${count === 1 ? 'file' : 'files'} from CoSync` : 'Update from CoSync';
-        });
       }
     } catch {
     } finally {
@@ -237,22 +244,63 @@ export const Room = () => {
     }
   }, [token, roomId, githubRepo]);
 
+  const fetchGitStatusRef = useRef(fetchGitStatus);
+  fetchGitStatusRef.current = fetchGitStatus;
+
+  useEffect(() => {
+    if (githubRepo && token && !isLoading && !roomError) {
+      fetchGitStatus();
+      fetch(`${API_URL}/api/github/branches?repo=${encodeURIComponent(githubRepo)}`, {
+        headers: { Authorization: `Bearer ${token}` }
+      })
+        .then((res) => res.json())
+        .then((data) => {
+          if (Array.isArray(data.branches)) {
+            setGithubBranches(data.branches);
+          }
+        })
+        .catch(() => {
+        });
+    }
+  }, [githubRepo, token, isLoading, roomError, fetchGitStatus]);
+
+  const hasUser = Boolean(user);
+  const adminInspectFlag = searchParams.get('adminView') === '1';
+
   useEffect(() => {
     if (isAuthLoading) return;
-    if (!user || !token) {
+    if (!hasUser || !token) {
       setIsLoading(false);
       return;
     }
 
     setIsLoading(true);
+    setPermissionsLoaded(false);
+    setShareVisibility(null);
+    setShareRole(null);
+    setPresenceLoaded(false);
 
     const fetchRoomData = async () => {
       try {
-        const response = await fetch(`${API_URL}/api/room/${roomId}`, {
-          headers: {
-            Authorization: `Bearer ${token}`
+        const querySuffix = adminInspectFlag ? '?adminView=1' : '';
+        const [response, ghStatusRes] = await Promise.all([
+          fetch(`${API_URL}/api/room/${roomId}${querySuffix}`, {
+            headers: {
+              Authorization: `Bearer ${token}`
+            }
+          }),
+          fetch(`${API_URL}/api/github/status`, {
+            headers: { Authorization: `Bearer ${token}` }
+          }).catch(() => null)
+        ]);
+        if (ghStatusRes && ghStatusRes.ok) {
+          const ghData = await ghStatusRes.json().catch(() => null);
+          if (ghData) {
+            setGithubConnected(Boolean(ghData.connected && !ghData.needsReconnect));
+            setGitAuthExpired(Boolean(ghData.needsReconnect));
+            setGithubUsername(ghData.githubUsername || '');
           }
-        });
+        }
         if (response.status === 401) {
           logout();
           return;
@@ -263,13 +311,16 @@ export const Room = () => {
         }
         setRoomError('');
         setRoomTitle(data.name || 'Workspace');
+        setOwnerName(data.ownerName || '');
         setGithubRepo(data.githubRepo || '');
         setGithubBranch(data.githubBranch || '');
         setIsOwner(Boolean(data.isOwner));
+        setIsAdminView(Boolean(data.isAdminView));
         setUserRole(data.userRole === 'viewer' ? 'viewer' : 'editor');
         setShareVisibility(data.shareVisibility === 'invited' ? 'invited' : 'signed-in');
         setShareRole(data.shareRole === 'viewer' ? 'viewer' : 'editor');
         setInvitedEmails(Array.isArray(data.invitedEmails) ? data.invitedEmails : []);
+        setPermissionsLoaded(true);
 
         const loadedFiles: FileItem[] = data.files || [];
         setFiles(loadedFiles);
@@ -333,8 +384,8 @@ export const Room = () => {
           type: 'join',
           roomId,
           token,
-          userName: user.name,
-          userPicture: user.picture || ''
+          userName: user?.name || 'User',
+          userPicture: user?.picture || ''
         }));
       };
 
@@ -353,6 +404,8 @@ export const Room = () => {
 
         if (data.type === 'welcome') {
           setSelfId(data.selfId || '');
+        } else if (data.type === 'room_error') {
+          setRoomError(data.error || 'Workspace not found');
         } else if (data.type === 'voice_signal') {
           voiceSignalHandlerRef.current(data.fromId, data.signal);
         } else if (data.type === 'code_change') {
@@ -363,15 +416,16 @@ export const Room = () => {
             return file;
           }));
         } else if (data.type === 'room_users') {
-          setActiveUsers(data.users);
+          setActiveUsers(Array.isArray(data.users) ? data.users : []);
+          setPresenceLoaded(true);
         } else if (data.type === 'files_sync') {
           const synced: FileItem[] = data.files || [];
           setFiles(synced);
           const validIds = new Set(synced.filter((f) => f.type !== 'folder').map((f) => f.id));
           setOpenTabIds(prev => prev.filter((id) => validIds.has(id)));
+          fetchGitStatusRef.current?.();
         } else if (data.type === 'file_saved') {
-          setSaveStatus('saved');
-          setLastSavedAt(Date.now());
+          fetchGitStatusRef.current?.();
         } else if (data.type === 'user_typing') {
           const targetFileId: string = data.fileId;
           const typerName: string = data.userName || 'Someone';
@@ -413,7 +467,7 @@ export const Room = () => {
       typingTimersRef.current = {};
       socketRef.current?.close();
     };
-  }, [roomId, user, token, isAuthLoading]);
+  }, [roomId, hasUser, token, isAuthLoading]);
 
   const openableFiles = files.filter((f) => f.type !== 'folder');
   const openableFilesMap = new Map(openableFiles.map((f) => [f.id, f]));
@@ -459,7 +513,6 @@ export const Room = () => {
   const handleCodeChange = useCallback((newContent: string) => {
     if (!activeFile || userRole !== 'editor') return;
 
-    setSaveStatus('saving');
     setFiles(prev => prev.map(file => {
       if (file.id === activeFile.id) {
         return { ...file, content: newContent };
@@ -488,87 +541,17 @@ export const Room = () => {
     }
   }, [activeFile, userRole, roomId, user?.name]);
 
-  const handleFormatDocument = useCallback(() => {
-    if (!activeFile || userRole !== 'editor') return;
-    const content = activeFile.content || '';
-    if (activeFile.language === 'json') {
-      try {
-        const formatted = `${JSON.stringify(JSON.parse(content), null, editorSettings.tabSize)}\n`;
-        handleCodeChange(formatted);
-        showToast('Formatted JSON');
-      } catch {
-        showToast('Invalid JSON syntax', 'error');
-      }
-      return;
-    }
-
-    const lines = content.split('\n').map((l) => l.replace(/\s+$/g, ''));
-    const formatted = `${lines.join('\n').replace(/\n+$/, '')}\n`;
-    handleCodeChange(formatted);
-    showToast('Document formatted');
-  }, [activeFile, userRole, editorSettings.tabSize, handleCodeChange, showToast]);
-
-  const handleRunActiveFile = useCallback(() => {
-    if (!activeFile) return;
-    setShowConsole(true);
-
-    if (activeFile.language === 'html') {
-      const cssContent = files.filter((f) => f.language === 'css').map((f) => f.content).join('\n');
-      const doc = `<!doctype html><html><head><style>${cssContent}</style></head><body>${activeFile.content}</body></html>`;
-      setPreviewHtmlDoc(doc);
-      setConsoleLogs([]);
-      setRunFrameKey(prev => prev + 1);
-      return;
-    }
-
-    if (activeFile.language === 'javascript' || activeFile.language === 'javascriptreact') {
-      setConsoleLogs([]);
-      const runnerDoc = `<!doctype html><html><body><script>
-        const send = (level, args) => {
-          const text = args.map(a => {
-            try { return typeof a === 'object' ? JSON.stringify(a, null, 2) : String(a); }
-            catch { return String(a); }
-          }).join(' ');
-          parent.postMessage({ source: 'cosync-runner', level, text }, '*');
-        };
-        console.log = (...a) => send('log', a);
-        console.warn = (...a) => send('warn', a);
-        console.error = (...a) => send('error', a);
-        window.onerror = (msg) => send('error', [msg]);
-        try {
-          ${activeFile.content}
-        } catch (err) {
-          send('error', [err && err.message ? err.message : String(err)]);
-        }
-      </script></body></html>`;
-      setPreviewHtmlDoc(runnerDoc);
-      setRunFrameKey(prev => prev + 1);
-    }
-  }, [activeFile, files]);
-
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
-        e.preventDefault();
-        if (userRole === 'viewer') return;
-        if (saveStatus === 'saved') {
-          showToast('Already saved ✓');
-          return;
-        }
-        if (!activeFile || !socketRef.current || socketRef.current.readyState !== WebSocket.OPEN) return;
-        socketRef.current.send(JSON.stringify({
-          type: 'save_file',
-          roomId,
-          fileId: activeFile.id,
-          content: activeFile.content
-        }));
-      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'p' && !e.shiftKey) {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'p' && !e.shiftKey) {
         e.preventDefault();
         setQuickOpenQuery('');
+        setQuickOpenIndex(0);
         setShowQuickOpen(true);
       } else if ((e.ctrlKey || e.metaKey) && (e.key.toLowerCase() === 'k' || (e.shiftKey && e.key.toLowerCase() === 'p'))) {
         e.preventDefault();
         setCommandQuery('');
+        setCommandIndex(0);
         setShowCommandPalette(true);
       } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'b') {
         e.preventDefault();
@@ -590,7 +573,7 @@ export const Room = () => {
 
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [activeFile, roomId, saveStatus, userRole, showToast]);
+  }, []);
 
   const handleSelectFile = useCallback((id: string) => {
     setOpenTabIds(prev => (prev.includes(id) ? prev : [...prev, id]));
@@ -642,6 +625,7 @@ export const Room = () => {
       setOpenTabIds(prev => (prev.includes(data.item.id) ? prev : [...prev, data.item.id]));
       setActiveFileId(data.item.id);
     }
+    fetchGitStatus();
     showToast(`${type === 'folder' ? 'Folder' : 'File'} created`);
   };
 
@@ -675,6 +659,7 @@ export const Room = () => {
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Failed to replace');
       setFiles(data.files || []);
+      fetchGitStatus();
       showToast(`Updated ${updates.length} ${updates.length === 1 ? 'file' : 'files'}`);
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Replace failed', 'error');
@@ -703,6 +688,7 @@ export const Room = () => {
       if (activeFileId && !validIds.has(activeFileId)) {
         setActiveFileId(remainingTabs[0] || '');
       }
+      fetchGitStatus();
       showToast(`${target.type === 'folder' ? 'Folder' : 'File'} deleted`);
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Failed to delete item', 'error');
@@ -724,6 +710,7 @@ export const Room = () => {
       throw new Error(data.error || 'Failed to rename item');
     }
     setFiles(data.files || []);
+    fetchGitStatus();
     showToast('Renamed');
   };
 
@@ -732,7 +719,8 @@ export const Room = () => {
     shareRole?: 'editor' | 'viewer';
     invitedEmails?: string[];
   }) => {
-    if (!token || !isOwner) return;
+    if (!token || !isOwner || !permissionsLoaded || isUpdatingSharing) return;
+    setIsUpdatingSharing(true);
     try {
       const res = await fetch(`${API_URL}/api/rooms/${roomId}`, {
         method: 'PATCH',
@@ -744,12 +732,24 @@ export const Room = () => {
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Failed to update sharing');
-      setShareVisibility(data.shareVisibility || 'signed-in');
-      setShareRole(data.shareRole || 'editor');
-      setInvitedEmails(data.invitedEmails || []);
-      showToast('Sharing settings updated');
+      const nextVisibility = data.shareVisibility === 'invited' ? 'invited' : 'signed-in';
+      const nextRole = data.shareRole === 'viewer' ? 'viewer' : 'editor';
+      setShareVisibility(nextVisibility);
+      setShareRole(nextRole);
+      setInvitedEmails(Array.isArray(data.invitedEmails) ? data.invitedEmails : []);
+      if (updates.shareRole !== undefined) {
+        showToast(`Link access updated: ${nextRole === 'viewer' ? 'Viewer' : 'Editor'}`);
+      } else if (updates.shareVisibility !== undefined) {
+        showToast(`Link access updated: ${nextVisibility === 'invited' ? 'Invited only' : 'Anyone with link'}`);
+      } else if (updates.invitedEmails !== undefined) {
+        showToast('Invited list updated');
+      } else {
+        showToast('Sharing settings updated');
+      }
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Failed to update sharing', 'error');
+    } finally {
+      setIsUpdatingSharing(false);
     }
   };
 
@@ -763,7 +763,7 @@ export const Room = () => {
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Failed to regenerate link');
       showToast('Invite link regenerated');
-      navigate(`/room/${data.roomId}`, { replace: true });
+      navigate(`/workspace/${data.roomId}`, { replace: true });
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Failed to regenerate link', 'error');
     }
@@ -792,6 +792,10 @@ export const Room = () => {
   };
 
   const openPushDialog = () => {
+    if (!gitStatus || gitStatus.changedCount === 0) {
+      showToast('No changes to push', 'info');
+      return;
+    }
     setShowPushModal(true);
     setPushError('');
     setPushSuccessUrl('');
@@ -799,7 +803,8 @@ export const Room = () => {
     fetchGitStatus();
   };
 
-  const handlePullGithub = async () => {
+  const handlePullGithub = async (targetBranch?: string) => {
+    const branchToPull = targetBranch || githubBranch || 'main';
     if (!token || isPullingGithub || userRole !== 'editor') return;
     setIsPullingGithub(true);
     try {
@@ -809,13 +814,17 @@ export const Room = () => {
           'Content-Type': 'application/json',
           Authorization: `Bearer ${token}`
         },
-        body: JSON.stringify({ branch: githubBranch || 'main' })
+        body: JSON.stringify({ branch: branchToPull })
       });
       const data = await res.json();
+      if (res.status === 401 || data.needsReconnect) {
+        setGitAuthExpired(true);
+      }
       if (!res.ok) throw new Error(data.error || 'Failed to pull from GitHub');
       setFiles(data.files || []);
+      if (data.branch) setGithubBranch(data.branch);
       await fetchGitStatus();
-      showToast('Pulled latest changes from GitHub');
+      showToast(targetBranch ? `Switched to ${data.branch || branchToPull}` : 'Pulled latest changes from GitHub');
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Pull failed', 'error');
     } finally {
@@ -824,7 +833,16 @@ export const Room = () => {
   };
 
   const handlePushGithub = async () => {
+    const trimmedMessage = commitMessage.trim();
     if (!token || isPushing) return;
+    if (!gitStatus || gitStatus.changedCount === 0) {
+      setPushError('No changes to push');
+      return;
+    }
+    if (!trimmedMessage) {
+      setPushError('Commit message is required');
+      return;
+    }
     setIsPushing(true);
     setPushError('');
     setPushSuccessUrl('');
@@ -836,9 +854,12 @@ export const Room = () => {
           'Content-Type': 'application/json',
           Authorization: `Bearer ${token}`
         },
-        body: JSON.stringify({ commitMessage: commitMessage.trim() || 'Update from CoSync' })
+        body: JSON.stringify({ commitMessage: trimmedMessage })
       });
       const data = await res.json();
+      if (res.status === 401 || data.needsReconnect) {
+        setGitAuthExpired(true);
+      }
       if (!res.ok) {
         throw new Error(data.error || 'Failed to push to GitHub');
       }
@@ -878,11 +899,21 @@ export const Room = () => {
           >
             <h2 style={{ margin: 0, fontSize: '18px', fontWeight: 600 }}>Sign in required</h2>
             <p style={{ margin: 0, fontSize: '13.5px', color: 'var(--muted)' }}>
-              Sign in with Google to open and collaborate in this workspace.
+              Sign in to open and collaborate in this workspace.
             </p>
 
             {hasGoogleClientId ? (
-              <div style={{ display: 'flex', justifyContent: 'center', width: '100%', paddingTop: '4px' }}>
+              <div
+                className="cs-focus-wrap"
+                style={{
+                  width: '100%',
+                  borderRadius: '10px',
+                  overflow: 'hidden',
+                  backgroundColor: '#FFFFFF',
+                  display: 'flex',
+                  justifyContent: 'center'
+                }}
+              >
                 <GoogleLogin
                   onSuccess={async (credentialResponse) => {
                     if (credentialResponse.credential) {
@@ -895,9 +926,12 @@ export const Room = () => {
                     }
                   }}
                   onError={() => setAuthError('Google Sign-In failed')}
-                  theme="filled_black"
+                  theme="outline"
+                  size="large"
                   shape="rectangular"
                   text="continue_with"
+                  logo_alignment="center"
+                  width="316"
                 />
               </div>
             ) : (
@@ -977,57 +1011,69 @@ export const Room = () => {
 
   const activeFileTypers = activeFile ? (typingByFile[activeFile.id] || []) : [];
 
-  const getSavedStatusText = () => {
+  const getConnectionStatusText = () => {
     if (connectionState === 'reconnecting') return 'Reconnecting...';
     if (connectionState === 'connecting') return 'Connecting...';
-    if (userRole === 'viewer') return 'View only · Synced';
-    if (saveStatus === 'saving') return 'Saving...';
-    const secs = Math.floor((Date.now() - lastSavedAt) / 1000);
-    if (secs < 10) return 'Saved to cloud · just now';
-    return 'Saved to cloud';
+    if (isAdminView) return 'Admin view · Read-only';
+    if (userRole === 'viewer') return 'Connected · View-only';
+    return 'Auto-sync · Connected';
   };
 
   const getStatusDotColor = () => {
     if (connectionState !== 'connected') return 'var(--warning)';
-    if (saveStatus === 'saving') return 'var(--warning)';
     return 'var(--success)';
   };
 
-  const canRunActiveFile = Boolean(
-    activeFile &&
-    (activeFile.language === 'javascript' || activeFile.language === 'javascriptreact' || activeFile.language === 'html')
-  );
+  const hasGitChanges = Boolean(gitStatus && gitStatus.changedCount > 0);
+  const onlineLabel = presenceLoaded ? `${activeUsers.length} online` : 'Connecting...';
 
   const quickOpenFiles = openableFiles.filter((f) =>
     f.name.toLowerCase().includes(quickOpenQuery.trim().toLowerCase())
   );
 
   const commands = [
-    { id: 'quick-open', label: 'Go to File...', shortcut: 'Ctrl+P', run: () => { setQuickOpenQuery(''); setShowQuickOpen(true); } },
-    { id: 'toggle-sidebar', label: 'Toggle Sidebar Panel', shortcut: 'Ctrl+B', run: () => setSidebarPanelOpen(prev => !prev) },
-    { id: 'toggle-wrap', label: `Word Wrap: ${editorSettings.wordWrap ? 'Off' : 'On'}`, shortcut: '', run: () => handleChangeEditorSettings({ ...editorSettings, wordWrap: !editorSettings.wordWrap }) },
-    ...(userRole === 'editor' && activeFile ? [{ id: 'format', label: 'Format Document', shortcut: '', run: handleFormatDocument }] : []),
-    ...(canRunActiveFile ? [{ id: 'run', label: 'Run / Preview File', shortcut: '', run: handleRunActiveFile }] : []),
-    ...(activeFile?.language === 'markdown' ? [{ id: 'md-preview', label: markdownPreview ? 'Show Markdown Source' : 'Preview Markdown', shortcut: '', run: () => setMarkdownPreview(prev => !prev) }] : []),
-    ...(githubRepo && userRole === 'editor' ? [{ id: 'push', label: 'Push to GitHub...', shortcut: '', run: openPushDialog }] : []),
-    { id: 'export', label: 'Export Workspace as ZIP', shortcut: '', run: handleDownloadZip },
-    { id: 'shortcuts', label: 'Keyboard Shortcuts', shortcut: '?', run: () => setShowShortcutsModal(true) },
-    { id: 'tour', label: 'Workspace Tour', shortcut: '', run: () => setShowRoomTour(true) }
+    { id: 'quick-open', label: 'Go to File...', shortcut: 'Ctrl+P', icon: 'file', run: () => { setQuickOpenQuery(''); setQuickOpenIndex(0); setShowQuickOpen(true); } },
+    { id: 'explorer', label: 'Open Explorer', shortcut: 'Ctrl+B', icon: 'folder', run: () => setRequestedSidebarTab({ tab: 'explorer', nonce: Date.now() }) },
+    { id: 'search', label: 'Search Across Files', shortcut: '', icon: 'search', run: () => setRequestedSidebarTab({ tab: 'search', nonce: Date.now() }) },
+    { id: 'git', label: 'Open Source Control', shortcut: '', icon: 'git', run: () => setRequestedSidebarTab({ tab: 'git', nonce: Date.now() }) },
+    { id: 'settings', label: 'Open Editor Settings', shortcut: '', icon: 'settings', run: () => setRequestedSidebarTab({ tab: 'settings', nonce: Date.now() }) },
+    { id: 'toggle-sidebar', label: 'Toggle Sidebar Panel', shortcut: 'Ctrl+B', icon: 'sidebar', run: () => setSidebarPanelOpen(prev => !prev) },
+    { id: 'toggle-wrap', label: `Word Wrap: ${editorSettings.wordWrap ? 'Off' : 'On'}`, shortcut: '', icon: 'wrap', run: () => handleChangeEditorSettings({ ...editorSettings, wordWrap: !editorSettings.wordWrap }) },
+    { id: 'voice', label: voice.voiceJoined ? (voice.isMuted ? 'Unmute Microphone' : 'Mute Microphone') : 'Join Voice Chat', shortcut: '', icon: 'mic', run: () => (voice.voiceJoined ? voice.toggleMute() : voice.joinVoice()) },
+    ...(activeFile?.language === 'markdown' ? [{ id: 'md-preview', label: markdownPreview ? 'Show Markdown Source' : 'Preview Markdown', shortcut: '', icon: 'file', run: () => setMarkdownPreview(prev => !prev) }] : []),
+    ...(githubRepo && userRole === 'editor' && hasGitChanges ? [{ id: 'push', label: 'Push to GitHub...', shortcut: '', icon: 'git', run: openPushDialog }] : []),
+    { id: 'export', label: 'Export Workspace as ZIP', shortcut: '', icon: 'zip', run: handleDownloadZip },
+    { id: 'shortcuts', label: 'Keyboard Shortcuts', shortcut: '?', icon: 'key', run: () => setShowShortcutsModal(true) },
+    { id: 'tour', label: 'Workspace Tour', shortcut: '', icon: 'compass', run: () => setShowRoomTour(true) }
   ].filter((cmd) => cmd.label.toLowerCase().includes(commandQuery.trim().toLowerCase()));
+
+  const renderPaletteIcon = (kind: string) => {
+    const props = { width: 14, height: 14, viewBox: '0 0 16 16', fill: 'none', stroke: 'var(--muted)', strokeWidth: 1.5, strokeLinecap: 'round' as const, strokeLinejoin: 'round' as const, style: { flexShrink: 0 } };
+    if (kind === 'search') return <svg {...props}><circle cx="7" cy="7" r="4.5" /><line x1="10.5" y1="10.5" x2="14" y2="14" /></svg>;
+    if (kind === 'git') return <svg {...props}><circle cx="11.5" cy="11.5" r="2" /><circle cx="4.5" cy="4.5" r="2" /><path d="M4.5 14V6.5a5 5 0 0 0 5 5" /></svg>;
+    if (kind === 'folder') return <svg {...props}><path d="M2 4a1 1 0 0 1 1-1h3l1.2 1.4H13a1 1 0 0 1 1 1v6.6a1 1 0 0 1-1 1H3a1 1 0 0 1-1-1V4Z" /></svg>;
+    if (kind === 'mic') return <svg {...props}><rect x="6" y="2" width="4" height="7" rx="2" /><path d="M3.5 7.5a4.5 4.5 0 0 0 9 0" /><line x1="8" y1="12" x2="8" y2="14.5" /></svg>;
+    if (kind === 'settings') return <svg {...props}><circle cx="8" cy="8" r="2.2" /><path d="M8 2v1.5M8 12.5V14M2 8h1.5M12.5 8H14M3.8 3.8l1 1M11.2 11.2l1 1M12.2 3.8l-1 1M4.8 11.2l-1 1" /></svg>;
+    if (kind === 'zip') return <svg {...props}><path d="M8 2.5v7" /><polyline points="5.5 7 8 9.5 10.5 7" /><path d="M3 11.5v1.5a1 1 0 0 0 1 1h8a1 1 0 0 0 1-1v-1.5" /></svg>;
+    return <svg {...props}><path d="M9.5 1.5H4a1 1 0 0 0-1 1v11a1 1 0 0 0 1 1h8a1 1 0 0 0 1-1V5L9.5 1.5Z" /><path d="M9.5 1.5V5H13" /></svg>;
+  };
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', height: '100vh', width: '100vw', backgroundColor: 'var(--bg)', color: 'var(--text)', overflow: 'hidden' }}>
       <Navbar
         roomTitle={roomTitle}
-        githubBranch={githubBranch}
         activeUsers={activeUsers}
         speakingUserIds={voice.speakingUserIds}
         showRoomControls={true}
         isOwner={isOwner}
+        isAdminView={isAdminView}
         userRole={userRole}
+        permissionsLoaded={permissionsLoaded}
+        isUpdatingSharing={isUpdatingSharing}
         shareVisibility={shareVisibility}
         shareRole={shareRole}
         invitedEmails={invitedEmails}
+        onlineLabel={onlineLabel}
         onUpdateSharing={handleUpdateSharing}
         onRegenerateLink={handleRegenerateLink}
         voiceJoined={voice.voiceJoined}
@@ -1041,16 +1087,46 @@ export const Room = () => {
         onToggleFollowSpeaker={() => setFollowSpeaker(prev => !prev)}
         onJumpToUser={handleJumpToUser}
         user={user}
+        githubConnected={githubConnected}
+        githubExpired={gitAuthExpired}
+        githubUsername={githubUsername}
+        onConnectGithub={handleConnectGithub}
         onDownloadZip={handleDownloadZip}
-        onPushGithub={githubRepo ? openPushDialog : undefined}
         onOpenShortcuts={() => setShowShortcutsModal(true)}
         onOpenCommandPalette={() => {
           setCommandQuery('');
+          setCommandIndex(0);
           setShowCommandPalette(true);
         }}
         onOpenTour={() => setShowRoomTour(true)}
         onLogout={handleLogout}
       />
+
+      {isAdminView && (
+        <div style={{
+          padding: '8px 18px',
+          backgroundColor: 'var(--accent-soft)',
+          borderBottom: '1px solid rgba(99, 102, 241, 0.35)',
+          color: '#E0E7FF',
+          fontSize: '12.5px',
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'space-between',
+          flexWrap: 'wrap',
+          gap: '10px'
+        }}>
+          <span>
+            Viewing as administrator (read-only) — Owned by {ownerName || 'another user'}. This inspection is recorded in the admin audit log.
+          </span>
+          <button
+            onClick={() => navigate('/admin/workspaces')}
+            className="cs-btn-secondary"
+            style={{ height: '26px', padding: '0 10px', fontSize: '12px' }}
+          >
+            ← Back to Admin Console
+          </button>
+        </div>
+      )}
 
       <div style={{ flex: 1, display: 'flex', overflow: 'hidden' }}>
         <Sidebar
@@ -1062,10 +1138,15 @@ export const Room = () => {
           onTogglePanel={(next) => setSidebarPanelOpen(prev => (next !== undefined ? next : !prev))}
           githubRepo={githubRepo}
           githubBranch={githubBranch}
+          githubBranches={githubBranches}
+          gitAuthExpired={gitAuthExpired}
+          onReconnectGithub={handleConnectGithub}
+          requestedTab={requestedSidebarTab}
           gitStatus={gitStatus}
           isLoadingGitStatus={isLoadingGitStatus}
           onRefreshGitStatus={fetchGitStatus}
-          onPullGithub={handlePullGithub}
+          onPullGithub={() => handlePullGithub()}
+          onSwitchBranch={(branch) => handlePullGithub(branch)}
           isPullingGithub={isPullingGithub}
           editorSettings={editorSettings}
           onChangeEditorSettings={handleChangeEditorSettings}
@@ -1094,7 +1175,6 @@ export const Room = () => {
                 const isActive = activeFile?.id === file.id;
                 const baseName = file.name.split('/').pop() || file.name;
                 const tabTypers = typingByFile[file.id] || [];
-                const isDirtyTab = isActive && saveStatus === 'saving';
 
                 return (
                   <div
@@ -1128,9 +1208,6 @@ export const Room = () => {
                       <span style={{ width: '6px', height: '6px', borderRadius: '50%', backgroundColor: 'var(--success)', flexShrink: 0 }} />
                     )}
                     <span>{baseName}</span>
-                    {isDirtyTab && (
-                      <span title="Unsaved changes" style={{ width: '6px', height: '6px', borderRadius: '50%', backgroundColor: 'var(--warning)', flexShrink: 0 }} />
-                    )}
                     <button
                       onClick={(e) => handleCloseTab(file.id, e)}
                       title="Close tab"
@@ -1159,37 +1236,15 @@ export const Room = () => {
               })}
             </div>
 
-            {activeFile && (
+            {activeFile && activeFile.language === 'markdown' && (
               <div style={{ display: 'flex', alignItems: 'center', gap: '6px', padding: '0 10px', flexShrink: 0 }}>
-                {activeFile.language === 'markdown' && (
-                  <button
-                    onClick={() => setMarkdownPreview(prev => !prev)}
-                    className="cs-btn-secondary"
-                    style={{ height: '26px', padding: '0 10px', fontSize: '11.5px' }}
-                  >
-                    {markdownPreview ? 'Code' : 'Preview'}
-                  </button>
-                )}
-                {userRole === 'editor' && (
-                  <button
-                    onClick={handleFormatDocument}
-                    title="Format document"
-                    className="cs-btn-ghost cs-hide-mobile"
-                    style={{ height: '26px', padding: '0 8px', fontSize: '11.5px' }}
-                  >
-                    Format
-                  </button>
-                )}
-                {canRunActiveFile && (
-                  <button
-                    onClick={handleRunActiveFile}
-                    title="Run in sandboxed browser console"
-                    className="cs-btn-primary"
-                    style={{ height: '26px', padding: '0 10px', fontSize: '11.5px' }}
-                  >
-                    ▶ Run
-                  </button>
-                )}
+                <button
+                  onClick={() => setMarkdownPreview(prev => !prev)}
+                  className="cs-btn-secondary"
+                  style={{ height: '26px', padding: '0 10px', fontSize: '11.5px' }}
+                >
+                  {markdownPreview ? 'Code' : 'Preview'}
+                </button>
               </div>
             )}
           </div>
@@ -1208,6 +1263,7 @@ export const Room = () => {
                   tabSize={editorSettings.tabSize}
                   wordWrap={editorSettings.wordWrap}
                   lineNumbers={editorSettings.lineNumbers}
+                  theme={editorSettings.theme || 'obsidian'}
                   readOnly={userRole === 'viewer'}
                   highlightLine={
                     activeSpeaker && activeSpeaker.activeFileId === activeFile.id
@@ -1241,114 +1297,34 @@ export const Room = () => {
                 </div>
               </div>
             )}
-
-            {showConsole && (
-              <div style={{
-                height: '200px',
-                minHeight: '200px',
-                borderTop: '1px solid var(--border)',
-                backgroundColor: 'var(--surface)',
-                display: 'flex',
-                flexDirection: 'column'
-              }}>
-                <div style={{
-                  height: '32px',
-                  padding: '0 12px',
-                  borderBottom: '1px solid var(--border)',
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'space-between',
-                  fontSize: '11px',
-                  fontWeight: 600,
-                  color: 'var(--muted)',
-                  textTransform: 'uppercase',
-                  letterSpacing: '0.5px'
-                }}>
-                  <span>{activeFile?.language === 'html' ? 'Live HTML Preview' : 'Console Output'}</span>
-                  <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
-                    <button
-                      onClick={() => setConsoleLogs([])}
-                      className="cs-btn-ghost"
-                      style={{ height: '22px', padding: '0 8px', fontSize: '11px', textTransform: 'none' }}
-                    >
-                      Clear
-                    </button>
-                    <button
-                      onClick={() => setShowConsole(false)}
-                      className="cs-btn-ghost"
-                      style={{ width: '22px', height: '22px', padding: 0, fontSize: '14px' }}
-                    >
-                      ×
-                    </button>
-                  </div>
-                </div>
-
-                {activeFile?.language === 'html' ? (
-                  <iframe
-                    key={runFrameKey}
-                    title="HTML Preview"
-                    sandbox="allow-scripts"
-                    srcDoc={previewHtmlDoc}
-                    style={{ flex: 1, border: 'none', backgroundColor: '#ffffff' }}
-                  />
-                ) : (
-                  <>
-                    <iframe
-                      key={runFrameKey}
-                      title="JS Runner"
-                      sandbox="allow-scripts"
-                      srcDoc={previewHtmlDoc}
-                      style={{ display: 'none' }}
-                    />
-                    <div style={{ flex: 1, overflowY: 'auto', padding: '10px 14px', fontFamily: 'monospace', fontSize: '12.5px', display: 'flex', flexDirection: 'column', gap: '4px' }}>
-                      {consoleLogs.length === 0 ? (
-                        <span style={{ color: 'var(--muted)' }}>No console output yet.</span>
-                      ) : (
-                        consoleLogs.map((entry, idx) => (
-                          <div
-                            key={idx}
-                            style={{
-                              color: entry.level === 'error' ? 'var(--danger)' : entry.level === 'warn' ? 'var(--warning)' : 'var(--text)',
-                              whiteSpace: 'pre-wrap'
-                            }}
-                          >
-                            {entry.text}
-                          </div>
-                        ))
-                      )}
-                    </div>
-                  </>
-                )}
-              </div>
-            )}
           </div>
         </main>
       </div>
 
       <footer data-tour="tour-status" style={{
-        height: '26px',
-        minHeight: '26px',
+        height: '28px',
+        minHeight: '28px',
         backgroundColor: 'var(--surface)',
         borderTop: '1px solid var(--border)',
         display: 'flex',
         alignItems: 'center',
         justifyContent: 'space-between',
         padding: '0 14px',
-        fontSize: '12px',
+        fontSize: '12.5px',
         color: 'var(--muted)'
       }}>
         <div style={{ display: 'flex', alignItems: 'center', gap: '14px' }}>
           <span style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}>
             <span style={{ width: '7px', height: '7px', borderRadius: '50%', backgroundColor: getStatusDotColor() }} />
-            {getSavedStatusText()}
+            {getConnectionStatusText()}
           </span>
           {githubRepo && (
             <span className="cs-hide-mobile" style={{ fontFamily: 'monospace' }}>
               {githubBranch || 'main'}
             </span>
           )}
-          <span className="cs-hide-mobile">
-            {activeUsers.length} online
+          <span aria-live="polite">
+            {onlineLabel}
           </span>
           {activeFileTypers.length > 0 && (
             <span style={{ color: 'var(--success)', fontWeight: 500 }}>
@@ -1475,23 +1451,33 @@ export const Room = () => {
               type="text"
               placeholder="Search files by name (Ctrl+P)..."
               value={quickOpenQuery}
-              onChange={(e) => setQuickOpenQuery(e.target.value)}
+              onChange={(e) => {
+                setQuickOpenQuery(e.target.value);
+                setQuickOpenIndex(0);
+              }}
               onKeyDown={(e) => {
-                if (e.key === 'Enter' && quickOpenFiles.length > 0) {
-                  handleSelectFile(quickOpenFiles[0].id);
+                if (e.key === 'ArrowDown' && quickOpenFiles.length > 0) {
+                  e.preventDefault();
+                  setQuickOpenIndex((prev) => (prev + 1) % quickOpenFiles.length);
+                } else if (e.key === 'ArrowUp' && quickOpenFiles.length > 0) {
+                  e.preventDefault();
+                  setQuickOpenIndex((prev) => (prev - 1 + quickOpenFiles.length) % quickOpenFiles.length);
+                } else if (e.key === 'Enter' && quickOpenFiles.length > 0) {
+                  const chosen = quickOpenFiles[Math.min(quickOpenIndex, quickOpenFiles.length - 1)];
+                  handleSelectFile(chosen.id);
                   setShowQuickOpen(false);
                 }
               }}
               className="cs-input"
               style={{ width: '100%', height: '38px', padding: '0 12px', fontSize: '13.5px' }}
             />
-            <div style={{ overflowY: 'auto', maxHeight: '310px', display: 'flex', flexDirection: 'column', gap: '2px' }}>
+            <div style={{ overflowY: 'auto', maxHeight: '280px', display: 'flex', flexDirection: 'column', gap: '2px' }}>
               {quickOpenFiles.length === 0 ? (
                 <div style={{ padding: '14px', textAlign: 'center', color: 'var(--muted)', fontSize: '12.5px' }}>
                   No matching files
                 </div>
               ) : (
-                quickOpenFiles.map((f) => (
+                quickOpenFiles.map((f, idx) => (
                   <button
                     key={f.id}
                     onClick={() => {
@@ -1499,12 +1485,32 @@ export const Room = () => {
                       setShowQuickOpen(false);
                     }}
                     className="cs-nav-item"
-                    style={{ width: '100%', padding: '8px 10px', textAlign: 'left', fontSize: '13px', fontFamily: 'monospace' }}
+                    style={{
+                      width: '100%',
+                      padding: '8px 10px',
+                      textAlign: 'left',
+                      fontSize: '13px',
+                      fontFamily: 'monospace',
+                      backgroundColor: idx === Math.min(quickOpenIndex, quickOpenFiles.length - 1) ? 'var(--raised)' : 'transparent',
+                      color: idx === Math.min(quickOpenIndex, quickOpenFiles.length - 1) ? 'var(--text)' : 'var(--muted)'
+                    }}
                   >
                     {f.name}
                   </button>
                 ))
               )}
+            </div>
+            <div style={{
+              padding: '6px 4px 2px',
+              borderTop: '1px solid var(--border)',
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              fontSize: '11.5px',
+              color: 'var(--muted)'
+            }}>
+              <span>↑↓ navigate · Enter open</span>
+              <span>Esc close</span>
             </div>
           </div>
         </div>
@@ -1518,40 +1524,80 @@ export const Room = () => {
           <div
             onClick={(e) => e.stopPropagation()}
             className="cs-modal"
-            style={{ width: '100%', maxWidth: '480px', height: 'fit-content', maxHeight: '400px', padding: '12px', display: 'flex', flexDirection: 'column', gap: '8px' }}
+            style={{ width: '100%', maxWidth: '500px', height: 'fit-content', maxHeight: '420px', padding: '12px', display: 'flex', flexDirection: 'column', gap: '8px' }}
           >
             <input
               autoFocus
               type="text"
               placeholder="Type a command (Ctrl+K)..."
               value={commandQuery}
-              onChange={(e) => setCommandQuery(e.target.value)}
+              onChange={(e) => {
+                setCommandQuery(e.target.value);
+                setCommandIndex(0);
+              }}
               onKeyDown={(e) => {
-                if (e.key === 'Enter' && commands.length > 0) {
+                if (e.key === 'ArrowDown' && commands.length > 0) {
+                  e.preventDefault();
+                  setCommandIndex((prev) => (prev + 1) % commands.length);
+                } else if (e.key === 'ArrowUp' && commands.length > 0) {
+                  e.preventDefault();
+                  setCommandIndex((prev) => (prev - 1 + commands.length) % commands.length);
+                } else if (e.key === 'Enter' && commands.length > 0) {
+                  const chosen = commands[Math.min(commandIndex, commands.length - 1)];
                   setShowCommandPalette(false);
-                  commands[0].run();
+                  chosen.run();
                 }
               }}
               className="cs-input"
               style={{ width: '100%', height: '38px', padding: '0 12px', fontSize: '13.5px' }}
             />
-            <div style={{ overflowY: 'auto', maxHeight: '310px', display: 'flex', flexDirection: 'column', gap: '2px' }}>
-              {commands.map((cmd) => (
-                <button
-                  key={cmd.id}
-                  onClick={() => {
-                    setShowCommandPalette(false);
-                    cmd.run();
-                  }}
-                  className="cs-nav-item"
-                  style={{ width: '100%', padding: '8px 10px', display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: '13px' }}
-                >
-                  <span>{cmd.label}</span>
-                  {cmd.shortcut && (
-                    <span style={{ fontSize: '11px', color: 'var(--muted)', fontFamily: 'monospace' }}>{cmd.shortcut}</span>
-                  )}
-                </button>
-              ))}
+            <div style={{ overflowY: 'auto', maxHeight: '285px', display: 'flex', flexDirection: 'column', gap: '2px' }}>
+              {commands.length === 0 ? (
+                <div style={{ padding: '14px', textAlign: 'center', color: 'var(--muted)', fontSize: '12.5px' }}>
+                  No matching commands
+                </div>
+              ) : (
+                commands.map((cmd, idx) => (
+                  <button
+                    key={cmd.id}
+                    onClick={() => {
+                      setShowCommandPalette(false);
+                      cmd.run();
+                    }}
+                    className="cs-nav-item"
+                    style={{
+                      width: '100%',
+                      padding: '8px 10px',
+                      display: 'flex',
+                      justifyContent: 'space-between',
+                      alignItems: 'center',
+                      fontSize: '13px',
+                      backgroundColor: idx === Math.min(commandIndex, commands.length - 1) ? 'var(--raised)' : 'transparent',
+                      color: idx === Math.min(commandIndex, commands.length - 1) ? 'var(--text)' : 'var(--muted)'
+                    }}
+                  >
+                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: '9px' }}>
+                      {renderPaletteIcon(cmd.icon)}
+                      <span>{cmd.label}</span>
+                    </span>
+                    {cmd.shortcut && (
+                      <span style={{ fontSize: '11.5px', color: 'var(--muted)', fontFamily: 'monospace' }}>{cmd.shortcut}</span>
+                    )}
+                  </button>
+                ))
+              )}
+            </div>
+            <div style={{
+              padding: '6px 4px 2px',
+              borderTop: '1px solid var(--border)',
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              fontSize: '11.5px',
+              color: 'var(--muted)'
+            }}>
+              <span>↑↓ navigate · Enter open</span>
+              <span>Esc close</span>
             </div>
           </div>
         </div>
@@ -1576,7 +1622,6 @@ export const Room = () => {
                 ['Quick File Finder', 'Ctrl + P'],
                 ['Command Palette', 'Ctrl + K'],
                 ['Toggle Sidebar', 'Ctrl + B'],
-                ['Save File', 'Ctrl + S'],
                 ['Find in File', 'Ctrl + F'],
                 ['Push to Talk (outside editor)', 'Hold Space'],
                 ['Push to Talk (anywhere)', 'Hold Alt + Space'],
@@ -1631,7 +1676,7 @@ export const Room = () => {
 
             {gitStatus?.remoteBehind && (
               <div style={{ padding: '10px 12px', borderRadius: '6px', backgroundColor: 'rgba(251, 191, 36, 0.1)', border: '1px solid rgba(251, 191, 36, 0.35)', fontSize: '12.5px', color: 'var(--warning)' }}>
-                Remote branch has newer commits since your import. Pushing may overwrite remote changes on modified files.
+                Remote branch is ahead. Pushing may overwrite changes on modified files.
               </div>
             )}
 
@@ -1643,7 +1688,7 @@ export const Room = () => {
                 <div className="cs-skeleton" style={{ height: '64px', width: '100%' }} />
               ) : !gitStatus || gitStatus.changedFiles.length === 0 ? (
                 <div style={{ fontSize: '12.5px', color: 'var(--muted)', padding: '10px', backgroundColor: 'var(--bg)', border: '1px solid var(--border)', borderRadius: '6px' }}>
-                  No local file changes detected compared to remote branch.
+                  No changes
                 </div>
               ) : (
                 <div style={{ maxHeight: '200px', overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: '8px', backgroundColor: 'var(--bg)', border: '1px solid var(--border)', borderRadius: '6px', padding: '10px' }}>
@@ -1679,17 +1724,25 @@ export const Room = () => {
                 id="push-commit-msg"
                 autoFocus
                 type="text"
-                placeholder="e.g. Update logic"
+                placeholder="Required commit message (e.g. Fix auth check)"
                 value={commitMessage}
-                disabled={isPushing}
-                onChange={(e) => setCommitMessage(e.target.value)}
+                disabled={isPushing || !hasGitChanges}
+                onChange={(e) => {
+                  setCommitMessage(e.target.value);
+                  if (pushError === 'Commit message is required') setPushError('');
+                }}
                 onKeyDown={(e) => {
-                  if (e.key === 'Enter') handlePushGithub();
+                  if (e.key === 'Enter' && hasGitChanges && commitMessage.trim()) handlePushGithub();
                   if (e.key === 'Escape') setShowPushModal(false);
                 }}
                 className="cs-input"
                 style={{ width: '100%', height: '40px', padding: '0 12px', fontSize: '13.5px' }}
               />
+              {hasGitChanges && !commitMessage.trim() && (
+                <span style={{ fontSize: '11.5px', color: 'var(--muted)' }}>
+                  Commit message is required before pushing.
+                </span>
+              )}
             </div>
 
             {pushError && (
@@ -1730,7 +1783,8 @@ export const Room = () => {
               </button>
               <button
                 onClick={handlePushGithub}
-                disabled={isPushing}
+                disabled={isPushing || isLoadingGitStatus || !hasGitChanges || !commitMessage.trim()}
+                title={!hasGitChanges ? 'No changes to push' : !commitMessage.trim() ? 'Commit message is required' : 'Push commit to GitHub'}
                 className="cs-btn-primary"
                 style={{ height: '36px', padding: '0 16px', fontSize: '13px' }}
               >

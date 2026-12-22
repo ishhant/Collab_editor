@@ -9,6 +9,7 @@ import { ConfirmModal } from '../components/ConfirmModal';
 import { OnboardingTour } from '../components/OnboardingTour';
 import type { TourStep } from '../components/OnboardingTour';
 import { useToast } from '../components/Toast';
+import { formatBytes, formatRelativeTime } from '../utils/format';
 
 interface WorkspaceSummary {
   roomId: string;
@@ -19,7 +20,14 @@ interface WorkspaceSummary {
   fileCount: number;
   totalBytes?: number;
   languages?: string[];
+  languageStats?: Array<{ language: string; percent: number }>;
   updatedAt: string;
+}
+
+interface SharedWorkspaceSummary extends WorkspaceSummary {
+  ownerName: string;
+  ownerPicture?: string;
+  sharedRole: 'editor' | 'viewer';
 }
 
 interface GithubRepo {
@@ -36,6 +44,7 @@ interface ImportPreview {
   skippedCount: number;
   maxBytes: number;
   exceedsLimit: boolean;
+  limitReason?: string;
 }
 
 interface TemplateDef {
@@ -48,14 +57,14 @@ interface TemplateDef {
 const TEMPLATES: TemplateDef[] = [
   {
     id: 'blank',
-    label: 'Blank',
-    description: 'Empty workspace',
+    label: 'Blank workspace',
+    description: 'Empty directory from scratch',
     files: []
   },
   {
     id: 'react',
     label: 'React + Vite',
-    description: 'JSX starter',
+    description: 'React app with Vite',
     files: [
       { name: 'src', type: 'folder', content: '' },
       { name: 'index.html', type: 'file', content: '<!doctype html>\n<html>\n  <body>\n    <div id="root"></div>\n  </body>\n</html>\n' },
@@ -66,10 +75,10 @@ const TEMPLATES: TemplateDef[] = [
   },
   {
     id: 'web',
-    label: 'HTML / CSS / JS',
-    description: 'Browser runnable',
+    label: 'HTML, CSS & JS',
+    description: 'Static web starter',
     files: [
-      { name: 'index.html', type: 'file', content: '<div class="card">\n  <h1>Hello Web</h1>\n  <p id="msg">Ready to run</p>\n</div>\n' },
+      { name: 'index.html', type: 'file', content: '<div class="card">\n  <h1>Hello Web</h1>\n  <p id="msg">Ready to start</p>\n</div>\n' },
       { name: 'styles.css', type: 'file', content: '.card {\n  font-family: system-ui, sans-serif;\n  padding: 20px;\n}\n' },
       { name: 'main.js', type: 'file', content: 'console.log("App started!");\n' }
     ]
@@ -77,7 +86,7 @@ const TEMPLATES: TemplateDef[] = [
   {
     id: 'python',
     label: 'Python',
-    description: 'Script + README',
+    description: 'Python script starter',
     files: [
       { name: 'main.py', type: 'file', content: 'def greet(name):\n    return f"Hello, {name}!"\n\nprint(greet("CoSync"))\n' },
       { name: 'README.md', type: 'file', content: '# Python Workspace\n\nWrite and collaborate on Python code.\n' }
@@ -113,28 +122,6 @@ const parseGithubRepoInput = (value: string) => {
   return trimmed;
 };
 
-const formatBytes = (bytes: number) => {
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
-};
-
-const formatRelativeTime = (isoString: string) => {
-  try {
-    const diffMs = Date.now() - new Date(isoString).getTime();
-    const mins = Math.floor(diffMs / 60000);
-    if (mins < 1) return 'just now';
-    if (mins < 60) return `${mins}m ago`;
-    const hours = Math.floor(mins / 60);
-    if (hours < 24) return `${hours}h ago`;
-    const days = Math.floor(hours / 24);
-    if (days < 30) return `${days}d ago`;
-    return new Date(isoString).toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
-  } catch {
-    return '';
-  }
-};
-
 const getLanguageDot = (lang: string) => {
   switch (lang) {
     case 'javascript':
@@ -145,31 +132,75 @@ const getLanguageDot = (lang: string) => {
     case 'html': return { color: '#FB923C', label: 'HTML' };
     case 'css': return { color: '#C084FC', label: 'CSS' };
     case 'json': return { color: '#34D399', label: 'JSON' };
-    case 'markdown': return { color: '#98A2B5', label: 'Markdown' };
-    default: return { color: '#98A2B5', label: lang };
+    case 'markdown': return { color: '#A6B0C3', label: 'Markdown' };
+    default: return { color: '#A6B0C3', label: lang };
   }
+};
+
+const TemplateIcon = ({ id }: { id: string }) => {
+  if (id === 'react') {
+    return (
+      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#38BDF8" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+        <circle cx="12" cy="12" r="2.2" />
+        <ellipse cx="12" cy="12" rx="9" ry="4" transform="rotate(30 12 12)" />
+        <ellipse cx="12" cy="12" rx="9" ry="4" transform="rotate(-30 12 12)" />
+      </svg>
+    );
+  }
+  if (id === 'web') {
+    return (
+      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#FB923C" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+        <polyline points="8 6 2 12 8 18" />
+        <polyline points="16 6 22 12 16 18" />
+        <line x1="14" y1="4" x2="10" y2="20" />
+      </svg>
+    );
+  }
+  if (id === 'python') {
+    return (
+      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#60A5FA" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+        <polyline points="4 17 10 11 4 5" />
+        <line x1="12" y1="19" x2="20" y2="19" />
+      </svg>
+    );
+  }
+  if (id === 'github') {
+    return (
+      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#C7D2FE" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+        <circle cx="18" cy="18" r="3" />
+        <circle cx="6" cy="6" r="3" />
+        <path d="M6 21V9a9 9 0 0 0 9 9" />
+      </svg>
+    );
+  }
+  return (
+    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#A6B0C3" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+      <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
+      <polyline points="14 2 14 8 20 8" />
+    </svg>
+  );
 };
 
 const DASHBOARD_TOUR_STEPS: TourStep[] = [
   {
     target: 'tour-quota',
-    title: 'Your workspace quota',
-    description: 'You start with 2 persistent cloud workspaces (up to 10 MB each). Invite friends to unlock bonus slots.'
+    title: 'Your plan & storage',
+    description: 'View active workspaces and track available cloud storage for your plan.'
   },
   {
     target: 'tour-create',
     title: 'Create or import',
-    description: 'Launch from a starter template, upload a ZIP archive, or import any GitHub repository.'
+    description: 'Start from a template, upload a ZIP archive, or import from GitHub.'
   },
   {
     target: 'tour-join',
-    title: 'Join a collaborator',
-    description: 'Paste any invite link or room ID to jump directly into a friend’s live coding session.'
+    title: 'Join workspace',
+    description: 'Paste a workspace link or ID to collaborate in real time.'
   },
   {
     target: 'tour-referral',
-    title: 'Invite a friend, +1 workspace',
-    description: 'Share your referral link. Every friend who signs up unlocks +1 extra workspace slot for you.'
+    title: 'Invite friends',
+    description: 'Share your invite link — each friend who joins unlocks +1 extra workspace slot.'
   }
 ];
 
@@ -179,8 +210,32 @@ export const Home = () => {
   const { showToast } = useToast();
 
   const [workspaces, setWorkspaces] = useState<WorkspaceSummary[]>([]);
+  const [sharedWorkspaces, setSharedWorkspaces] = useState<SharedWorkspaceSummary[]>([]);
   const [roomsLoadedOnce, setRoomsLoadedOnce] = useState(false);
+  const [baseWorkspacesLimit, setBaseWorkspacesLimit] = useState(2);
   const [maxWorkspaces, setMaxWorkspaces] = useState(2);
+  const [totalStorageBytes, setTotalStorageBytes] = useState(0);
+  const [totalStorageLimitBytes, setTotalStorageLimitBytes] = useState(10 * 1024 * 1024);
+  const [freeTotalStorageMb, setFreeTotalStorageMb] = useState(10);
+  const [plusTotalStorageMb, setPlusTotalStorageMb] = useState(50);
+  const [isPlusPlan, setIsPlusPlan] = useState(false);
+  const [showPlansModal, setShowPlansModal] = useState(false);
+  const [systemStatus, setSystemStatus] = useState<{
+    announcementText: string;
+    announcementType: 'neutral' | 'green' | 'amber' | 'red';
+    announcementAudience: 'all' | 'free' | 'admins';
+    pauseNewSignups: boolean;
+    pauseRoomCreation: boolean;
+    maintenanceMode: boolean;
+  }>({
+    announcementText: '',
+    announcementType: 'neutral',
+    announcementAudience: 'all',
+    pauseNewSignups: false,
+    pauseRoomCreation: false,
+    maintenanceMode: false
+  });
+  const [maintenanceError, setMaintenanceError] = useState('');
   const [referralCode, setReferralCode] = useState('');
   const [referralBonus, setReferralBonus] = useState(0);
   const [maxReferralBonus, setMaxReferralBonus] = useState(3);
@@ -194,6 +249,7 @@ export const Home = () => {
   const [createMode, setCreateMode] = useState<'empty' | 'github' | 'zip'>('empty');
   const [selectedTemplateId, setSelectedTemplateId] = useState<string>('blank');
   const [workspaceName, setWorkspaceName] = useState('');
+  const [nameTouched, setNameTouched] = useState(false);
   const [isCreating, setIsCreating] = useState(false);
   const [modalError, setModalError] = useState('');
 
@@ -201,6 +257,7 @@ export const Home = () => {
   const [zipTotalBytes, setZipTotalBytes] = useState(0);
   const [zipSkippedCount, setZipSkippedCount] = useState(0);
   const [zipFileName, setZipFileName] = useState('');
+  const [isZipDragOver, setIsZipDragOver] = useState(false);
 
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [openRowMenuId, setOpenRowMenuId] = useState<string | null>(null);
@@ -209,10 +266,14 @@ export const Home = () => {
   const [renameError, setRenameError] = useState('');
   const [deleteTarget, setDeleteTarget] = useState<WorkspaceSummary | null>(null);
   const [joinInput, setJoinInput] = useState('');
+  const [joinError, setJoinError] = useState('');
+  const [isJoining, setIsJoining] = useState(false);
   const [authError, setAuthError] = useState('');
+  const [legalModal, setLegalModal] = useState<'privacy' | 'terms' | null>(null);
 
   const [githubStatusLoaded, setGithubStatusLoaded] = useState(false);
   const [githubConnected, setGithubConnected] = useState(false);
+  const [githubExpired, setGithubExpired] = useState(false);
   const [githubUsername, setGithubUsername] = useState('');
   const [repos, setRepos] = useState<GithubRepo[]>([]);
   const [repoSearch, setRepoSearch] = useState('');
@@ -228,14 +289,46 @@ export const Home = () => {
   const [previewError, setPreviewError] = useState('');
 
   const menuContainerRef = useRef<HTMLDivElement | null>(null);
+  const zipInputRef = useRef<HTMLInputElement | null>(null);
 
   const hasGoogleClientId = Boolean(import.meta.env.VITE_GOOGLE_CLIENT_ID);
-  const isLimitReached = workspaces.length >= maxWorkspaces;
+  const isAdmin = Boolean(user?.isAdmin);
+  const isPlus = isAdmin || isPlusPlan || user?.plan === 'plus';
+  const isLimitReached = !isPlus && workspaces.length >= maxWorkspaces;
+  const creationBlocked = !isAdmin && (systemStatus.pauseRoomCreation || systemStatus.maintenanceMode);
+  const activeStorageLimitBytes = isPlus ? plusTotalStorageMb * 1024 * 1024 : Math.max(1024 * 1024, totalStorageLimitBytes || freeTotalStorageMb * 1024 * 1024);
+  const totalStorageMb = Math.round(activeStorageLimitBytes / (1024 * 1024));
+  const remainingStorageBytes = Math.max(0, activeStorageLimitBytes - totalStorageBytes);
   const showDashboardSkeleton = isAuthLoading || (Boolean(user && token) && !roomsLoadedOnce);
 
   useEffect(() => {
     document.title = user ? 'Workspaces · CoSync' : 'Sign in · CoSync';
   }, [user]);
+
+  useEffect(() => {
+    fetch(`${API_URL}/api/system/status`)
+      .then((res) => res.json())
+      .then((data) => {
+        if (data && typeof data.announcementText === 'string') {
+          setSystemStatus({
+            announcementText: data.announcementText || '',
+            announcementType: data.announcementType || 'neutral',
+            announcementAudience: data.announcementAudience || 'all',
+            pauseNewSignups: Boolean(data.pauseNewSignups),
+            pauseRoomCreation: Boolean(data.pauseRoomCreation),
+            maintenanceMode: Boolean(data.maintenanceMode)
+          });
+          if (data.limits) {
+            if (typeof data.limits.baseWorkspaceLimit === 'number') setBaseWorkspacesLimit(data.limits.baseWorkspaceLimit);
+            if (typeof data.limits.maxInviteBonus === 'number') setMaxReferralBonus(data.limits.maxInviteBonus);
+            if (typeof data.limits.freeTotalStorageMb === 'number') setFreeTotalStorageMb(data.limits.freeTotalStorageMb);
+            if (typeof data.limits.plusTotalStorageMb === 'number') setPlusTotalStorageMb(data.limits.plusTotalStorageMb);
+          }
+        }
+      })
+      .catch(() => {
+      });
+  }, []);
 
   useEffect(() => {
     const onDocClick = (e: MouseEvent) => {
@@ -260,9 +353,11 @@ export const Home = () => {
   useEffect(() => {
     if (!user || !token) {
       setWorkspaces([]);
+      setSharedWorkspaces([]);
       setRoomsLoadedOnce(false);
       setGithubStatusLoaded(false);
       setGithubConnected(false);
+      setGithubExpired(false);
       setGithubUsername('');
       setRepos([]);
       setReposError('');
@@ -280,10 +375,22 @@ export const Home = () => {
           return;
         }
         const data = await res.json();
+        if (res.status === 503 && data.maintenanceMode) {
+          setMaintenanceError(data.error || 'CoSync is currently in maintenance mode.');
+          return;
+        }
         if (!res.ok) {
           throw new Error(data.error || 'Failed to load workspaces');
         }
+        setMaintenanceError('');
         setWorkspaces(data.rooms || []);
+        setSharedWorkspaces(Array.isArray(data.sharedRooms) ? data.sharedRooms : []);
+        if (typeof data.totalStorageBytes === 'number') setTotalStorageBytes(data.totalStorageBytes);
+        if (typeof data.totalStorageLimitBytes === 'number') setTotalStorageLimitBytes(data.totalStorageLimitBytes);
+        if (typeof data.baseWorkspacesLimit === 'number') setBaseWorkspacesLimit(data.baseWorkspacesLimit);
+        if (typeof data.freeTotalStorageMb === 'number') setFreeTotalStorageMb(data.freeTotalStorageMb);
+        if (typeof data.plusTotalStorageMb === 'number') setPlusTotalStorageMb(data.plusTotalStorageMb);
+        setIsPlusPlan(Boolean(data.isPlus || data.plan === 'plus'));
         if (typeof data.maxWorkspaces === 'number') setMaxWorkspaces(data.maxWorkspaces);
         if (typeof data.referralCode === 'string') setReferralCode(data.referralCode);
         if (typeof data.referralBonusWorkspaces === 'number') setReferralBonus(data.referralBonusWorkspaces);
@@ -306,7 +413,8 @@ export const Home = () => {
         });
         if (res.ok) {
           const data = await res.json();
-          setGithubConnected(Boolean(data.connected));
+          setGithubConnected(Boolean(data.connected && !data.needsReconnect));
+          setGithubExpired(Boolean(data.needsReconnect));
           setGithubUsername(data.githubUsername || '');
         }
       } catch {
@@ -332,6 +440,8 @@ export const Home = () => {
       if (!res.ok) {
         if (res.status === 401 || data.needsReconnect) {
           setReposNeedsReconnect(true);
+          setGithubExpired(true);
+          setGithubConnected(false);
         }
         setReposError(data.error || `Failed to load repositories (${res.status})`);
         setRepos([]);
@@ -339,13 +449,10 @@ export const Home = () => {
       }
       if (Array.isArray(data.repos)) {
         setRepos(data.repos);
-        if (data.repos.length > 0) {
-          setSelectedRepo((prev) => {
-            if (prev && data.repos.some((r: GithubRepo) => r.fullName === prev)) return prev;
-            setSelectedBranch(data.repos[0].defaultBranch || 'main');
-            return data.repos[0].fullName;
-          });
-        }
+        setGithubExpired(false);
+        setSelectedRepo((prev) =>
+          prev && data.repos.some((r: GithubRepo) => r.fullName === prev) ? prev : ''
+        );
       }
     } catch (err) {
       setReposError(err instanceof Error ? err.message : 'Unable to reach server while loading repositories');
@@ -427,6 +534,7 @@ export const Home = () => {
       showToast('VITE_GITHUB_CLIENT_ID is not configured', 'error');
       return;
     }
+    sessionStorage.setItem('github_return_to', '/');
     const redirectUri = `${window.location.origin}/github/callback`;
     const url = `https://github.com/login/oauth/authorize?client_id=${encodeURIComponent(GITHUB_CLIENT_ID)}&redirect_uri=${encodeURIComponent(redirectUri)}&scope=repo`;
     window.location.href = url;
@@ -440,6 +548,7 @@ export const Home = () => {
         headers: { Authorization: `Bearer ${token}` }
       });
       setGithubConnected(false);
+      setGithubExpired(false);
       setGithubUsername('');
       setRepos([]);
       setReposError('');
@@ -456,16 +565,24 @@ export const Home = () => {
     : (workspaceName.length > 0 ? validateWorkspaceName(workspaceName, true) : '');
 
   const openCreateModal = (mode: 'empty' | 'github' | 'zip' = 'empty', templateId = 'blank') => {
-    if (isLimitReached) return;
+    if (isLimitReached || creationBlocked) return;
     setModalError('');
     setWorkspaceName('');
+    setNameTouched(false);
     setCreateMode(mode);
     setSelectedTemplateId(templateId);
     setZipFiles([]);
     setZipTotalBytes(0);
     setZipSkippedCount(0);
     setZipFileName('');
+    setIsZipDragOver(false);
     setGithubUrlInput('');
+    setRepoSearch('');
+    setSelectedRepo('');
+    setSelectedBranch('main');
+    setBranches(['main']);
+    setImportPreview(null);
+    setPreviewError('');
     setShowCreateModal(true);
     if (mode === 'github' && githubConnected && (repos.length === 0 || reposError)) {
       fetchRepos();
@@ -486,7 +603,7 @@ export const Home = () => {
       }
       setWorkspaces(prev => [data.room, ...prev]);
       showToast('Sample workspace ready');
-      navigate(`/room/${data.room.roomId}`);
+      navigate(`/workspace/${data.room.roomId}`);
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Failed to launch sample', 'error');
     } finally {
@@ -561,10 +678,6 @@ export const Home = () => {
 
         const content = await entry.async('string');
         const size = new Blob([content]).size;
-        if (size > 1024 * 1024) {
-          skipped += 1;
-          continue;
-        }
         bytes += size;
         entries.push({ name: cleanPath, type: 'file', content });
       }
@@ -572,8 +685,8 @@ export const Home = () => {
       setZipFiles(entries);
       setZipTotalBytes(bytes);
       setZipSkippedCount(skipped);
-      if (bytes > 10 * 1024 * 1024) {
-        setModalError('Extracted workspace exceeds the 10 MB limit.');
+      if (bytes > remainingStorageBytes) {
+        setModalError(`Extracted workspace (${formatBytes(bytes)}) exceeds your remaining ${isPlus ? 'Plus' : 'Free'} plan storage (${formatBytes(remainingStorageBytes)} left of ${totalStorageMb} MB).`);
       }
     } catch {
       setModalError('Failed to read ZIP archive.');
@@ -615,9 +728,10 @@ export const Home = () => {
       }
 
       setWorkspaces(prev => [data.room, ...prev]);
+      setTotalStorageBytes(prev => prev + (data.room.totalBytes || 0));
       setShowCreateModal(false);
       showToast('Workspace created');
-      navigate(`/room/${data.room.roomId}`);
+      navigate(`/workspace/${data.room.roomId}`);
     } catch (e) {
       setModalError(e instanceof Error ? e.message : 'Failed to create workspace');
     } finally {
@@ -655,9 +769,10 @@ export const Home = () => {
       }
 
       setWorkspaces(prev => [data.room, ...prev]);
+      setTotalStorageBytes(prev => prev + (data.room.totalBytes || 0));
       setShowCreateModal(false);
       showToast(`Imported ${data.room.fileCount} files`);
-      navigate(`/room/${data.room.roomId}`);
+      navigate(`/workspace/${data.room.roomId}`);
     } catch (err) {
       setModalError(err instanceof Error ? err.message : 'Failed to import repository');
     } finally {
@@ -669,7 +784,7 @@ export const Home = () => {
     if (!token) return;
     setOpenRowMenuId(null);
     if (isLimitReached) {
-      showToast('Maximum 2 workspaces reached', 'error');
+      showToast(`Maximum ${maxWorkspaces} workspaces reached`, 'error');
       return;
     }
     try {
@@ -761,6 +876,7 @@ export const Home = () => {
         throw new Error(data.error || 'Failed to delete workspace');
       }
       setWorkspaces(prev => prev.filter(w => w.roomId !== target.roomId));
+      setTotalStorageBytes(prev => Math.max(0, prev - (target.totalBytes || 0)));
       showToast('Workspace deleted');
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Failed to delete workspace', 'error');
@@ -768,7 +884,7 @@ export const Home = () => {
   };
 
   const handleCopyLink = (roomId: string) => {
-    const shareUrl = `${window.location.origin}/room/${roomId}`;
+    const shareUrl = `${window.location.origin}/workspace/${roomId}`;
     navigator.clipboard.writeText(shareUrl);
     setCopiedId(roomId);
     showToast('Invite link copied');
@@ -812,13 +928,36 @@ export const Home = () => {
     }
   };
 
-  const handleJoinRoom = () => {
+  const handleJoinRoom = async () => {
     const raw = joinInput.trim();
-    if (!raw) return;
+    if (!raw || isJoining) return;
 
-    const match = raw.match(/\/room\/([^/?#]+)/);
-    const targetId = match ? match[1] : raw;
-    navigate(`/room/${targetId}`);
+    const match = raw.match(/\/(?:workspace|room)\/([^/?#]+)/);
+    const targetId = (match ? match[1] : raw).trim();
+    if (!targetId) return;
+
+    if (!token) {
+      navigate(`/workspace/${targetId}`);
+      return;
+    }
+
+    setIsJoining(true);
+    setJoinError('');
+    try {
+      const res = await fetch(`${API_URL}/api/room/${encodeURIComponent(targetId)}`, {
+        headers: { Authorization: `Bearer ${token}` }
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setJoinError(data.error || 'Workspace not found or you do not have access.');
+        return;
+      }
+      navigate(`/workspace/${targetId}`);
+    } catch {
+      setJoinError('Unable to verify workspace. Try again.');
+    } finally {
+      setIsJoining(false);
+    }
   };
 
   const filteredWorkspaces = workspaces
@@ -847,14 +986,19 @@ export const Home = () => {
       color: 'var(--text)',
       overflow: 'hidden'
     }}>
-      <Navbar
-        user={user}
-        githubConnected={githubConnected}
-        githubUsername={githubUsername}
-        onConnectGithub={user && githubStatusLoaded ? handleConnectGithub : undefined}
-        onDisconnectGithub={user && githubStatusLoaded ? handleDisconnectGithub : undefined}
-        onLogout={user ? logout : undefined}
-      />
+      {(isAuthLoading || user) && (
+        <Navbar
+          user={user}
+          githubConnected={githubConnected}
+          githubExpired={githubExpired}
+          githubUsername={githubUsername}
+          onConnectGithub={user && githubStatusLoaded ? handleConnectGithub : undefined}
+          onDisconnectGithub={user && githubStatusLoaded ? handleDisconnectGithub : undefined}
+          onOpenPlans={user ? () => setShowPlansModal(true) : undefined}
+          onOpenTour={user ? () => setShowTour(true) : undefined}
+          onLogout={user ? logout : undefined}
+        />
+      )}
 
       {isAuthLoading ? (
         <div style={{ flex: 1, display: 'flex', overflow: 'hidden' }}>
@@ -873,228 +1017,528 @@ export const Home = () => {
       ) : !user ? (
         <div style={{
           flex: 1,
+          overflowY: 'auto',
           display: 'flex',
           alignItems: 'center',
           justifyContent: 'center',
-          padding: '24px',
-          background: 'radial-gradient(circle at 50% 0%, rgba(99, 102, 241, 0.14), transparent 55%)'
+          padding: '40px 48px',
+          background: 'radial-gradient(circle at 18% 20%, rgba(99, 102, 241, 0.16), transparent 50%), radial-gradient(circle at 82% 82%, rgba(56, 189, 248, 0.1), transparent 46%)'
         }}>
-          <div
-            className="cs-modal"
-            style={{
-              width: '100%',
-              maxWidth: '400px',
-              padding: '36px 32px',
-              display: 'flex',
-              flexDirection: 'column',
-              alignItems: 'center',
-              textAlign: 'center',
-              gap: '20px'
-            }}
-          >
-            <svg width="42" height="42" viewBox="0 0 32 32">
-              <rect width="32" height="32" rx="8" fill="#6366F1" />
-              <path d="M21.5 11.2A6.8 6.8 0 0 0 16.3 9C12.3 9 9.5 11.9 9.5 16s2.8 7 6.8 7c2.1 0 3.9-.8 5.2-2.2" fill="none" stroke="#FFFFFF" strokeWidth="3.2" strokeLinecap="round" />
-            </svg>
-
-            {Boolean(localStorage.getItem('pendingReferralCode')) && (
-              <div style={{
-                padding: '7px 12px',
-                borderRadius: '999px',
-                backgroundColor: 'rgba(99, 102, 241, 0.14)',
-                border: '1px solid rgba(99, 102, 241, 0.32)',
-                color: '#A5B4FC',
-                fontSize: '12px',
-                fontWeight: 500,
-                display: 'inline-flex',
-                alignItems: 'center',
-                justifyContent: 'center',
-                gap: '6px',
-                alignSelf: 'center',
-              }}>
-                Invited by a friend — sign in to join and unlock their +1 bonus slot
+          <div className="cs-auth-split">
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '28px' }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
+                <svg width="38" height="38" viewBox="0 0 32 32">
+                  <rect width="32" height="32" rx="8" fill="#6366F1" />
+                  <path d="M21.5 11.2A6.8 6.8 0 0 0 16.3 9C12.3 9 9.5 11.9 9.5 16s2.8 7 6.8 7c2.1 0 3.9-.8 5.2-2.2" fill="none" stroke="#FFFFFF" strokeWidth="3.2" strokeLinecap="round" />
+                </svg>
+                <span style={{ fontSize: '21px', fontWeight: 600, letterSpacing: '-0.35px', color: 'var(--text)' }}>
+                  CoSync
+                </span>
               </div>
-            )}
-            <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
-              <h1 style={{ margin: 0, fontSize: '24px', fontWeight: 600, letterSpacing: '-0.4px' }}>
-                Sign in to CoSync
-              </h1>
-              <p style={{ margin: 0, fontSize: '14px', color: 'var(--muted)', lineHeight: 1.5 }}>
-                Collaborative cloud editor with real-time sync and direct GitHub repository import.
-              </p>
+
+              <div style={{ display: 'flex', flexDirection: 'column', gap: '14px' }}>
+                <h1 style={{ margin: 0, fontSize: '44px', fontWeight: 600, lineHeight: 1.12, letterSpacing: '-1px', color: 'var(--text)' }}>
+                  Code together,
+                  <br />
+                  without setup friction.
+                </h1>
+                <p style={{ margin: 0, fontSize: '16.5px', color: 'var(--muted)', lineHeight: 1.6, maxWidth: '560px' }}>
+                  Open cloud workspaces in seconds with live cursor sync, built-in voice chat, and two-way GitHub repository integration.
+                </p>
+              </div>
+
+              <div className="cs-auth-preview" style={{
+                backgroundColor: 'var(--surface)',
+                border: '1px solid var(--border)',
+                borderRadius: '16px',
+                overflow: 'hidden',
+                boxShadow: '0 24px 60px rgba(0, 0, 0, 0.5)'
+              }}>
+                <div style={{
+                  height: '40px',
+                  padding: '0 16px',
+                  borderBottom: '1px solid var(--border)',
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  backgroundColor: 'var(--raised)'
+                }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
+                    <div style={{ display: 'flex', gap: '6px' }}>
+                      <span style={{ width: '10px', height: '10px', borderRadius: '50%', backgroundColor: '#364052' }} />
+                      <span style={{ width: '10px', height: '10px', borderRadius: '50%', backgroundColor: '#364052' }} />
+                      <span style={{ width: '10px', height: '10px', borderRadius: '50%', backgroundColor: '#364052' }} />
+                    </div>
+                    <span style={{ fontSize: '12.5px', fontFamily: 'monospace', color: 'var(--text)', fontWeight: 500 }}>
+                      src/collab.ts
+                    </span>
+                  </div>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                    <span style={{ fontSize: '11.5px', color: 'var(--success)', backgroundColor: 'var(--success-soft)', padding: '2px 9px', borderRadius: '999px', fontWeight: 500 }}>
+                      Voice active
+                    </span>
+                    <span style={{ fontSize: '11.5px', color: '#A5B4FC', backgroundColor: 'var(--accent-soft)', padding: '2px 9px', borderRadius: '999px', fontWeight: 500 }}>
+                      2 online
+                    </span>
+                  </div>
+                </div>
+                <div style={{ display: 'flex', backgroundColor: 'var(--bg)' }}>
+                  <div style={{
+                    width: '148px',
+                    borderRight: '1px solid var(--border)',
+                    backgroundColor: 'var(--surface)',
+                    padding: '12px',
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: '6px',
+                    fontSize: '12px',
+                    fontFamily: 'monospace'
+                  }}>
+                    <span style={{ fontSize: '10.5px', fontWeight: 600, color: 'var(--muted)', letterSpacing: '0.6px', fontFamily: 'inherit', marginBottom: '2px' }}>
+                      FILES
+                    </span>
+                    <div style={{ padding: '4px 8px', borderRadius: '5px', backgroundColor: 'var(--raised)', color: 'var(--text)' }}>
+                      collab.ts
+                    </div>
+                    <div style={{ padding: '4px 8px', color: 'var(--muted)' }}>
+                      voice.ts
+                    </div>
+                    <div style={{ padding: '4px 8px', color: 'var(--muted)' }}>
+                      github.ts
+                    </div>
+                  </div>
+                  <pre style={{
+                    flex: 1,
+                    margin: 0,
+                    padding: '16px 18px',
+                    fontSize: '13px',
+                    lineHeight: 1.7,
+                    fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace',
+                    color: 'var(--text)',
+                    overflowX: 'auto'
+                  }}>
+                    <div style={{ display: 'flex', gap: '16px' }}>
+                      <span style={{ color: '#4B5563', userSelect: 'none', width: '14px', textAlign: 'right' }}>1</span>
+                      <span><span style={{ color: '#818CF8' }}>export function</span> <span style={{ color: '#38BDF8' }}>syncWorkspace</span>(roomId: <span style={{ color: '#34D399' }}>string</span>) {'{'}</span>
+                    </div>
+                    <div style={{ display: 'flex', gap: '16px' }}>
+                      <span style={{ color: '#4B5563', userSelect: 'none', width: '14px', textAlign: 'right' }}>2</span>
+                      <span>  <span style={{ color: '#818CF8' }}>const</span> session = connectSocket(roomId);</span>
+                    </div>
+                    <div style={{ display: 'flex', gap: '16px' }}>
+                      <span style={{ color: '#4B5563', userSelect: 'none', width: '14px', textAlign: 'right' }}>3</span>
+                      <span>  <span style={{ color: '#818CF8' }}>const</span> voice = joinAudioChannel(roomId);</span>
+                    </div>
+                    <div style={{ backgroundColor: 'rgba(99, 102, 241, 0.14)', borderRadius: '4px', padding: '0 6px', margin: '0 -6px', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                      <span style={{ display: 'flex', gap: '16px' }}>
+                        <span style={{ color: '#A5B4FC', userSelect: 'none', width: '14px', textAlign: 'right' }}>4</span>
+                        <span>  session.broadcastEdits(<span style={{ color: '#34D399' }}>'live'</span>);</span>
+                      </span>
+                      <span style={{ fontSize: '11px', color: '#E0E7FF', backgroundColor: '#4F46E5', padding: '1px 7px', borderRadius: '4px', fontWeight: 500 }}>
+                        Ishant · editing
+                      </span>
+                    </div>
+                    <div style={{ display: 'flex', gap: '16px' }}>
+                      <span style={{ color: '#4B5563', userSelect: 'none', width: '14px', textAlign: 'right' }}>5</span>
+                      <span>  <span style={{ color: '#818CF8' }}>return</span> {'{'} session, voice {'}'};</span>
+                    </div>
+                    <div style={{ display: 'flex', gap: '16px' }}>
+                      <span style={{ color: '#4B5563', userSelect: 'none', width: '14px', textAlign: 'right' }}>6</span>
+                      <span>{'}'}</span>
+                    </div>
+                  </pre>
+                </div>
+              </div>
+
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: '20px', fontSize: '13.5px', color: 'var(--muted)' }}>
+                <span style={{ display: 'inline-flex', alignItems: 'center', gap: '8px' }}>
+                  <span style={{ width: '6px', height: '6px', borderRadius: '50%', backgroundColor: 'var(--accent)' }} />
+                  Live cursor presence
+                </span>
+                <span style={{ display: 'inline-flex', alignItems: 'center', gap: '8px' }}>
+                  <span style={{ width: '6px', height: '6px', borderRadius: '50%', backgroundColor: 'var(--success)' }} />
+                  Push-to-talk voice chat
+                </span>
+                <span style={{ display: 'inline-flex', alignItems: 'center', gap: '8px' }}>
+                  <span style={{ width: '6px', height: '6px', borderRadius: '50%', backgroundColor: '#38BDF8' }} />
+                  GitHub branch sync
+                </span>
+              </div>
             </div>
 
-            {hasGoogleClientId ? (
-              <div style={{ width: '100%', display: 'flex', justifyContent: 'center', paddingTop: '4px' }}>
-                <GoogleLogin
-                  onSuccess={async (credentialResponse) => {
-                    if (credentialResponse.credential) {
-                      try {
-                        setAuthError('');
-                        await loginWithGoogle(credentialResponse.credential);
-                      } catch (err) {
-                        setAuthError(err instanceof Error ? err.message : 'Login failed');
-                      }
-                    }
-                  }}
-                  onError={() => setAuthError('Google Sign-In failed')}
-                  theme="filled_black"
-                  shape="rectangular"
-                  text="continue_with"
-                />
-              </div>
-            ) : (
-              <div style={{ fontSize: '12.5px', color: 'var(--warning)' }}>
-                Missing VITE_GOOGLE_CLIENT_ID
-              </div>
-            )}
+            <div
+              className="cs-modal"
+              style={{
+                width: '100%',
+                padding: '40px 36px',
+                borderRadius: '16px',
+                display: 'flex',
+                flexDirection: 'column',
+                gap: '24px'
+              }}
+            >
+              {Boolean(localStorage.getItem('pendingReferralCode')) && (
+                <div style={{
+                  padding: '7px 12px',
+                  borderRadius: '999px',
+                  backgroundColor: 'rgba(99, 102, 241, 0.14)',
+                  border: '1px solid rgba(99, 102, 241, 0.32)',
+                  color: '#A5B4FC',
+                  fontSize: '12px',
+                  fontWeight: 500,
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  alignSelf: 'flex-start'
+                }}>
+                  You've been invited to CoSync — sign in to continue
+                </div>
+              )}
 
-            {authError && (
-              <div style={{ color: 'var(--danger)', fontSize: '12.5px' }}>
-                {authError}
+              <div style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
+                <h2 style={{ margin: 0, fontSize: '26px', fontWeight: 600, letterSpacing: '-0.45px', color: 'var(--text)' }}>
+                  Welcome back
+                </h2>
+                <p style={{ margin: 0, fontSize: '14.5px', color: 'var(--muted)', lineHeight: 1.55 }}>
+                  Sign in with your Google account to create or join collaborative workspaces.
+                </p>
               </div>
-            )}
+
+              {hasGoogleClientId ? (
+                <div
+                  className="cs-focus-wrap"
+                  style={{
+                    width: '100%',
+                    borderRadius: '10px',
+                    overflow: 'hidden',
+                    backgroundColor: '#FFFFFF',
+                    display: 'flex',
+                    justifyContent: 'center'
+                  }}
+                >
+                  <GoogleLogin
+                    onSuccess={async (credentialResponse) => {
+                      if (credentialResponse.credential) {
+                        try {
+                          setAuthError('');
+                          await loginWithGoogle(credentialResponse.credential);
+                        } catch (err) {
+                          setAuthError(err instanceof Error ? err.message : 'Login failed');
+                        }
+                      }
+                    }}
+                    onError={() => setAuthError('Google Sign-In failed')}
+                    theme="outline"
+                    size="large"
+                    shape="rectangular"
+                    text="continue_with"
+                    logo_alignment="center"
+                    width="368"
+                  />
+                </div>
+              ) : (
+                <div style={{ fontSize: '12.5px', color: 'var(--warning)' }}>
+                  Missing VITE_GOOGLE_CLIENT_ID
+                </div>
+              )}
+
+              {authError && (
+                <div style={{ color: 'var(--danger)', fontSize: '13px' }}>
+                  {authError}
+                </div>
+              )}
+
+              <div style={{
+                paddingTop: '16px',
+                borderTop: '1px solid var(--border)',
+                display: 'flex',
+                flexDirection: 'column',
+                gap: '10px',
+                fontSize: '13px',
+                color: 'var(--muted)'
+              }}>
+                <div>
+                  Starts with 2 free cloud workspaces · Invite teammates anytime.
+                </div>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
+                  <button
+                    type="button"
+                    onClick={() => setLegalModal('privacy')}
+                    className="cs-btn-ghost"
+                    style={{ height: '24px', padding: '0 4px', fontSize: '12.5px' }}
+                  >
+                    Privacy
+                  </button>
+                  <span>·</span>
+                  <button
+                    type="button"
+                    onClick={() => setLegalModal('terms')}
+                    className="cs-btn-ghost"
+                    style={{ height: '24px', padding: '0 4px', fontSize: '12.5px' }}
+                  >
+                    Terms
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      ) : !isAdmin && (systemStatus.maintenanceMode || Boolean(maintenanceError)) ? (
+        <div style={{ flex: 1, display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '24px' }}>
+          <div className="cs-modal" style={{ width: '100%', maxWidth: '440px', padding: '32px', textAlign: 'center', display: 'flex', flexDirection: 'column', gap: '12px', alignItems: 'center' }}>
+            <span style={{ fontSize: '11px', fontWeight: 600, color: 'var(--warning)', backgroundColor: 'rgba(251, 191, 36, 0.12)', border: '1px solid rgba(251, 191, 36, 0.35)', padding: '3px 10px', borderRadius: '999px', textTransform: 'uppercase', letterSpacing: '0.5px' }}>
+              Maintenance
+            </span>
+            <h2 style={{ margin: 0, fontSize: '20px', fontWeight: 600 }}>Scheduled Maintenance</h2>
+            <p style={{ margin: 0, fontSize: '14px', color: 'var(--muted)', lineHeight: 1.55 }}>
+              {maintenanceError || 'CoSync is temporarily undergoing maintenance. Please check back in a few minutes.'}
+            </p>
           </div>
         </div>
       ) : (
-        <div className="cs-stack-mobile" style={{ flex: 1, display: 'flex', overflow: 'hidden' }}>
+        <div style={{ flex: 1, display: 'flex', flexDirection: 'column', overflow: 'hidden' }}>
+          {systemStatus.announcementText &&
+            (systemStatus.announcementAudience === 'all' ||
+              (systemStatus.announcementAudience === 'admins' && isAdmin) ||
+              (systemStatus.announcementAudience === 'free' && !isAdmin)) && (() => {
+              const styleMap = {
+                neutral: { bg: 'var(--accent-soft)', color: '#C7D2FE' },
+                green: { bg: 'var(--success-soft)', color: 'var(--success)' },
+                amber: { bg: 'var(--warning-soft)', color: 'var(--warning)' },
+                red: { bg: 'var(--danger-soft)', color: 'var(--danger)' }
+              };
+              const colors = styleMap[systemStatus.announcementType] || styleMap.neutral;
+              return (
+                <div style={{
+                  padding: '8px 20px',
+                  fontSize: '13px',
+                  fontWeight: 500,
+                  textAlign: 'center',
+                  borderBottom: '1px solid var(--border)',
+                  backgroundColor: colors.bg,
+                  color: colors.color
+                }}>
+                  {systemStatus.announcementText}
+                </div>
+              );
+            })()}
+          <div className="cs-stack-mobile" style={{ flex: 1, display: 'flex', overflow: 'hidden' }}>
           <aside
             className="cs-sidebar-mobile"
             style={{
-              width: '264px',
-              minWidth: '264px',
+              width: '272px',
+              minWidth: '272px',
               backgroundColor: 'var(--surface)',
               borderRight: '1px solid var(--border)',
               display: 'flex',
               flexDirection: 'column',
-              justifyContent: 'space-between',
+              gap: '20px',
               padding: '20px 16px',
               overflowY: 'auto'
             }}
           >
-            <div style={{ display: 'flex', flexDirection: 'column', gap: '22px' }}>
-              <div data-tour="tour-quota" style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
-                <span style={{ fontSize: '11px', fontWeight: 600, color: 'var(--muted)', letterSpacing: '0.6px', textTransform: 'uppercase' }}>
-                  Storage quota
+            <div data-tour="tour-quota" className="cs-card" style={{ padding: '14px', backgroundColor: 'var(--bg)', display: 'flex', flexDirection: 'column', gap: '10px' }}>
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px' }}>
+                <span style={{
+                  fontSize: '11.5px',
+                  fontWeight: 600,
+                  color: isPlus ? '#C7D2FE' : 'var(--text)',
+                  backgroundColor: isPlus ? 'var(--accent-soft)' : 'var(--raised)',
+                  border: '1px solid var(--border)',
+                  padding: '2px 8px',
+                  borderRadius: '999px'
+                }}>
+                  {isPlus ? 'Plus plan' : 'Free plan'}
                 </span>
-                {showDashboardSkeleton ? (
-                  <div className="cs-skeleton" style={{ height: '24px', width: '100%' }} />
-                ) : (
-                  <>
-                    <div style={{ fontSize: '12.5px', color: 'var(--text)', fontWeight: 500 }}>
-                      {workspaces.length} of {maxWorkspaces} workspaces used
+                <button
+                  type="button"
+                  onClick={() => setShowPlansModal(true)}
+                  className="cs-btn-ghost"
+                  style={{ height: '24px', padding: '0 6px', fontSize: '12px', color: '#A5B4FC' }}
+                >
+                  See plans
+                </button>
+              </div>
+
+              {showDashboardSkeleton ? (
+                <div className="cs-skeleton" style={{ height: '64px', width: '100%' }} />
+              ) : (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: '5px' }}>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '12.5px', color: 'var(--text)', fontWeight: 500 }}>
+                      <span>Workspaces</span>
+                      <span>{isPlus ? `${workspaces.length} · Unlimited` : `${workspaces.length} of ${maxWorkspaces}`}</span>
                     </div>
-                    <div style={{ width: '100%', height: '6px', backgroundColor: 'var(--bg)', borderRadius: '999px', overflow: 'hidden', border: '1px solid var(--border)' }}>
+                    {!isPlus && (
+                      <div style={{ width: '100%', height: '6px', backgroundColor: 'var(--surface)', borderRadius: '999px', overflow: 'hidden', border: '1px solid var(--border)' }}>
+                        <div style={{
+                          width: `${workspaces.length === 0 ? 0 : Math.min(100, (workspaces.length / Math.max(1, maxWorkspaces)) * 100)}%`,
+                          height: '100%',
+                          backgroundColor: isLimitReached ? 'var(--warning)' : 'var(--accent)',
+                          transition: 'width 0.25s ease'
+                        }} />
+                      </div>
+                    )}
+                  </div>
+
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: '5px' }}>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '12.5px', color: 'var(--text)', fontWeight: 500 }}>
+                      <span>Storage</span>
+                      <span>{formatBytes(totalStorageBytes)} of {totalStorageMb} MB</span>
+                    </div>
+                    <div style={{ width: '100%', height: '6px', backgroundColor: 'var(--surface)', borderRadius: '999px', overflow: 'hidden', border: '1px solid var(--border)' }}>
                       <div style={{
-                        width: `${Math.min(100, (workspaces.length / maxWorkspaces) * 100)}%`,
+                        width: `${totalStorageBytes === 0 ? 0 : Math.max(0.5, Math.min(100, (totalStorageBytes / Math.max(1, activeStorageLimitBytes)) * 100))}%`,
                         height: '100%',
-                        backgroundColor: isLimitReached ? 'var(--warning)' : 'var(--accent)',
+                        backgroundColor: totalStorageBytes >= activeStorageLimitBytes ? 'var(--danger)' : 'var(--accent)',
                         transition: 'width 0.25s ease'
                       }} />
                     </div>
-                  </>
-                )}
-              </div>
+                  </div>
+                </div>
+              )}
+            </div>
 
-              <div data-tour="tour-join" style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
-                <label
-                  htmlFor="join-room-input"
-                  style={{ fontSize: '11px', fontWeight: 600, color: 'var(--muted)', letterSpacing: '0.6px', textTransform: 'uppercase' }}
-                >
-                  Join by link or ID
-                </label>
-                <input
-                  id="join-room-input"
-                  type="text"
-                  placeholder="Paste invite link or ID"
-                  value={joinInput}
-                  onChange={(e) => setJoinInput(e.target.value)}
-                  onKeyDown={(e) => e.key === 'Enter' && handleJoinRoom()}
-                  className="cs-input"
-                  style={{ width: '100%', height: '40px', padding: '0 12px', fontSize: '13px' }}
-                />
-                <button
-                  onClick={handleJoinRoom}
-                  disabled={!joinInput.trim()}
-                  className="cs-btn-secondary"
-                  style={{ width: '100%', height: '38px', fontSize: '13px' }}
-                >
-                  Join workspace
-                </button>
-              </div>
-
-              <div
-                data-tour="tour-referral"
-                className="cs-card"
+            <div data-tour="tour-join" style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
+              <label
+                htmlFor="join-room-input"
+                style={{ fontSize: '12px', fontWeight: 600, color: 'var(--muted)' }}
+              >
+                Join workspace
+              </label>
+              <input
+                id="join-room-input"
+                type="text"
+                placeholder="Paste workspace link or ID"
+                value={joinInput}
+                onChange={(e) => {
+                  setJoinInput(e.target.value);
+                  if (joinError) setJoinError('');
+                }}
+                onKeyDown={(e) => e.key === 'Enter' && handleJoinRoom()}
+                className="cs-input"
                 style={{
-                  padding: '12px',
-                  backgroundColor: 'var(--bg)',
+                  width: '100%',
+                  height: '38px',
+                  padding: '0 12px',
+                  fontSize: '13px',
+                  borderColor: joinError ? 'var(--danger)' : undefined
+                }}
+              />
+              {joinError && (
+                <div style={{ fontSize: '12px', color: 'var(--danger)', lineHeight: 1.4 }}>
+                  {joinError}
+                </div>
+              )}
+              <button
+                onClick={handleJoinRoom}
+                disabled={!joinInput.trim() || isJoining}
+                className="cs-btn-secondary"
+                style={{ width: '100%', height: '36px', fontSize: '13px' }}
+              >
+                {isJoining ? 'Joining...' : 'Join'}
+              </button>
+            </div>
+
+            <div
+              data-tour="tour-referral"
+              className="cs-card"
+              style={{
+                padding: '14px',
+                backgroundColor: 'var(--bg)',
+                display: 'flex',
+                flexDirection: 'column',
+                gap: '8px'
+              }}
+            >
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '6px' }}>
+                <span style={{ fontSize: '13px', fontWeight: 600, color: 'var(--text)' }}>
+                  Invite friends
+                </span>
+                <span style={{
+                  fontSize: '11.5px',
+                  fontWeight: 600,
+                  color: referralBonus >= maxReferralBonus ? 'var(--success)' : '#C7D2FE',
+                  backgroundColor: referralBonus >= maxReferralBonus ? 'var(--success-soft)' : 'var(--accent-soft)',
+                  padding: '2px 7px',
+                  borderRadius: '999px'
+                }}>
+                  {referralBonus >= maxReferralBonus
+                    ? `${referralBonus} of ${maxReferralBonus} earned`
+                    : `${Math.max(0, maxReferralBonus - referralBonus)} left`}
+                </span>
+              </div>
+              <div style={{ fontSize: '12px', color: 'var(--muted)', lineHeight: 1.5 }}>
+                Free plan: {baseWorkspacesLimit} workspaces. Invite friends to earn up to {maxReferralBonus} extra slots ({baseWorkspacesLimit + maxReferralBonus} total). Earned {referralBonus} of {maxReferralBonus}.
+              </div>
+              <button
+                onClick={handleCopyReferral}
+                disabled={!referralCode}
+                className="cs-btn-secondary"
+                style={{ width: '100%', height: '32px', fontSize: '12px' }}
+              >
+                {referralCopied ? 'Invite link copied' : 'Copy invite link'}
+              </button>
+            </div>
+
+            <div style={{ paddingTop: '14px', borderTop: '1px solid var(--border)', display: 'flex', flexDirection: 'column', gap: '8px', marginTop: 'auto' }}>
+              <span style={{ fontSize: '12px', fontWeight: 600, color: 'var(--muted)' }}>
+                GitHub integration
+              </span>
+              {!githubStatusLoaded ? (
+                <div className="cs-skeleton" style={{ height: '36px', width: '100%' }} />
+              ) : githubExpired ? (
+                <div style={{
+                  padding: '10px',
+                  borderRadius: '8px',
+                  backgroundColor: 'var(--warning-soft)',
+                  border: '1px solid rgba(251, 191, 36, 0.35)',
                   display: 'flex',
                   flexDirection: 'column',
                   gap: '8px'
-                }}
-              >
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '6px' }}>
-                  <span style={{ fontSize: '12.5px', fontWeight: 600, color: 'var(--text)' }}>
-                    Invite a friend, +1 slot
-                  </span>
-                  {referralBonus > 0 && (
-                    <span style={{
-                      fontSize: '11px',
-                      fontWeight: 600,
-                      color: 'var(--success)',
-                      backgroundColor: 'var(--success-soft)',
-                      padding: '1px 6px',
-                      borderRadius: '999px'
-                    }}>
-                      +{referralBonus}/{maxReferralBonus}
+                }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '7px', fontSize: '12.5px', fontWeight: 500, color: 'var(--warning)' }}>
+                    <span style={{ width: '7px', height: '7px', borderRadius: '50%', backgroundColor: 'var(--warning)', flexShrink: 0 }} />
+                    <span style={{ whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                      {githubUsername ? `@${githubUsername} · ` : ''}Reconnect needed
                     </span>
-                  )}
+                  </div>
+                  <button
+                    onClick={handleConnectGithub}
+                    className="cs-btn-primary"
+                    style={{ width: '100%', height: '32px', fontSize: '12px' }}
+                  >
+                    Reconnect GitHub
+                  </button>
                 </div>
-                <div style={{ fontSize: '12px', color: 'var(--muted)', lineHeight: 1.45 }}>
-                  Earn +1 workspace when a friend signs up with your link (max {2 + maxReferralBonus} total).
-                </div>
-                <button
-                  onClick={handleCopyReferral}
-                  disabled={!referralCode}
-                  className="cs-btn-secondary"
-                  style={{ width: '100%', height: '32px', fontSize: '12px' }}
-                >
-                  {referralCopied ? 'Copied referral link' : 'Copy referral link'}
-                </button>
-              </div>
-            </div>
-
-            <div style={{ paddingTop: '16px', borderTop: '1px solid var(--border)', display: 'flex', flexDirection: 'column', gap: '10px' }}>
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                <span style={{ fontSize: '11px', fontWeight: 600, color: 'var(--muted)', letterSpacing: '0.6px', textTransform: 'uppercase' }}>
-                  GitHub integration
-                </span>
-                <button
-                  onClick={() => setShowTour(true)}
-                  className="cs-btn-ghost"
-                  style={{ height: '22px', padding: '0 6px', fontSize: '11px' }}
-                >
-                  Take tour
-                </button>
-              </div>
-              {!githubStatusLoaded ? (
-                <div className="cs-skeleton" style={{ height: '34px', width: '100%' }} />
               ) : githubConnected ? (
-                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px' }}>
-                  <div style={{ display: 'flex', alignItems: 'center', gap: '7px', fontSize: '13px', color: 'var(--text)', minWidth: 0 }}>
+                <div style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  gap: '8px',
+                  padding: '8px 10px',
+                  borderRadius: '8px',
+                  backgroundColor: 'var(--bg)',
+                  border: '1px solid var(--border)'
+                }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '7px', fontSize: '12.5px', color: 'var(--text)', minWidth: 0 }}>
                     <span style={{ width: '7px', height: '7px', borderRadius: '50%', backgroundColor: 'var(--success)', flexShrink: 0 }} />
                     <span style={{ whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
                       @{githubUsername}
                     </span>
                   </div>
-                  <button
-                    onClick={handleDisconnectGithub}
-                    className="cs-btn-danger-outline"
-                    style={{ height: '28px', padding: '0 10px', fontSize: '12px', flexShrink: 0 }}
-                  >
-                    Disconnect
-                  </button>
+                  <span style={{
+                    fontSize: '11px',
+                    fontWeight: 600,
+                    color: 'var(--success)',
+                    backgroundColor: 'var(--success-soft)',
+                    padding: '1px 7px',
+                    borderRadius: '999px',
+                    flexShrink: 0
+                  }}>
+                    Connected
+                  </span>
                 </div>
               ) : (
                 <button
@@ -1134,18 +1578,24 @@ export const Home = () => {
               }}>
                 <div>
                   <h1 style={{ margin: 0, fontSize: '28px', fontWeight: 600, letterSpacing: '-0.5px', color: 'var(--text)' }}>
-                    Your Workspaces
+                    Workspaces
                   </h1>
                   <p style={{ margin: '4px 0 0', color: 'var(--muted)', fontSize: '14px' }}>
-                    Create from a template, import a GitHub repo, or upload a ZIP archive.
+                    Create, import, and collaborate on workspaces in real time.
                   </p>
                 </div>
 
                 <button
                   data-tour="tour-create"
                   onClick={() => openCreateModal('empty', 'blank')}
-                  disabled={showDashboardSkeleton || isLimitReached}
-                  title={isLimitReached ? `Maximum ${maxWorkspaces} workspaces reached — delete one or invite a friend for +1 slot` : 'Create or import a workspace'}
+                  disabled={showDashboardSkeleton || isLimitReached || creationBlocked}
+                  title={
+                    creationBlocked
+                      ? 'Workspace creation is temporarily paused'
+                      : isLimitReached
+                        ? `Maximum ${maxWorkspaces} workspaces reached — delete one or invite a friend for +1 slot`
+                        : 'Create or import a workspace'
+                  }
                   className="cs-btn-primary"
                   style={{ height: '40px', padding: '0 18px', fontSize: '14px' }}
                 >
@@ -1154,21 +1604,30 @@ export const Home = () => {
               </div>
 
               {!showDashboardSkeleton && workspaces.length > 0 && (
-                <div style={{ display: 'flex', flexWrap: 'wrap', gap: '12px', alignItems: 'center', justifyContent: 'space-between' }}>
+                <div style={{
+                  display: 'flex',
+                  flexWrap: 'wrap',
+                  gap: '10px',
+                  alignItems: 'center',
+                  padding: '8px',
+                  backgroundColor: 'var(--surface)',
+                  border: '1px solid var(--border)',
+                  borderRadius: '10px'
+                }}>
                   <input
                     type="text"
                     placeholder="Search workspaces..."
                     value={searchQuery}
                     onChange={(e) => setSearchQuery(e.target.value)}
                     className="cs-input"
-                    style={{ flex: 1, minWidth: '220px', maxWidth: '380px', height: '40px', padding: '0 12px', fontSize: '13.5px' }}
+                    style={{ flex: 1, minWidth: '200px', height: '38px', padding: '0 12px', fontSize: '13.5px' }}
                   />
                   <select
                     aria-label="Sort workspaces"
                     value={sortBy}
                     onChange={(e) => setSortBy(e.target.value as 'updated' | 'name')}
-                    className="cs-input"
-                    style={{ height: '40px', padding: '0 12px', fontSize: '13px', backgroundColor: 'var(--surface)' }}
+                    className="cs-select"
+                    style={{ height: '38px', fontSize: '13px', minWidth: '165px' }}
                   >
                     <option value="updated">Recently updated</option>
                     <option value="name">Name (A–Z)</option>
@@ -1198,13 +1657,13 @@ export const Home = () => {
                   >
                     <div style={{ display: 'flex', flexDirection: 'column', gap: '6px', maxWidth: '560px' }}>
                       <span style={{ fontSize: '11px', fontWeight: 600, color: 'var(--accent)', letterSpacing: '0.6px', textTransform: 'uppercase' }}>
-                        Sample playground
+                        Quick start
                       </span>
                       <div style={{ fontSize: '18px', fontWeight: 600, color: 'var(--text)' }}>
-                        Try editing with a friend
+                        Interactive playground
                       </div>
                       <div style={{ fontSize: '13.5px', color: 'var(--muted)', lineHeight: 1.5 }}>
-                        Launch a pre-built interactive workspace with live JS console, HTML/CSS preview, and built-in voice chat. Share the link to test real-time sync immediately.
+                        Open a ready-to-edit web workspace with real-time sync and built-in voice chat.
                       </div>
                     </div>
                     <button
@@ -1213,20 +1672,20 @@ export const Home = () => {
                       className="cs-btn-primary"
                       style={{ height: '40px', padding: '0 18px', fontSize: '13.5px', flexShrink: 0 }}
                     >
-                      {isLaunchingSample ? 'Launching...' : 'Launch sample workspace →'}
+                      {isLaunchingSample ? 'Launching...' : 'Open playground →'}
                     </button>
                   </div>
 
                   <div style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
-                    <span style={{ fontSize: '12px', fontWeight: 600, color: 'var(--muted)', letterSpacing: '0.5px', textTransform: 'uppercase' }}>
-                      Or start from a template
+                    <span style={{ fontSize: '12px', fontWeight: 600, color: 'var(--muted)' }}>
+                      Create a new workspace
                     </span>
                     <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(210px, 1fr))', gap: '12px' }}>
                       {[
-                        { id: 'blank', mode: 'empty' as const, title: 'Blank Workspace', desc: 'Empty folder · Start from scratch', tag: 'Empty' },
-                        { id: 'react', mode: 'empty' as const, title: 'React + Vite', desc: 'JSX component + CSS starter', tag: 'JSX' },
-                        { id: 'web', mode: 'empty' as const, title: 'HTML / CSS / JS', desc: 'Live runnable web playground', tag: 'Web' },
-                        { id: 'github', mode: 'github' as const, title: 'Import from GitHub', desc: 'Clone any repo up to 10 MB', tag: 'Git' }
+                        { id: 'blank', mode: 'empty' as const, title: 'Blank workspace', desc: 'Empty directory from scratch', tag: 'Empty' },
+                        { id: 'react', mode: 'empty' as const, title: 'React + Vite', desc: 'React app with Vite', tag: 'JSX' },
+                        { id: 'web', mode: 'empty' as const, title: 'HTML, CSS & JS', desc: 'Static web starter', tag: 'Web' },
+                        { id: 'github', mode: 'github' as const, title: 'Import from GitHub', desc: 'Clone within remaining storage', tag: 'Git' }
                       ].map((card) => (
                         <button
                           key={card.id}
@@ -1241,8 +1700,11 @@ export const Home = () => {
                             gap: '10px'
                           }}
                         >
-                          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', width: '100%' }}>
-                            <span style={{ fontSize: '14px', fontWeight: 600, color: 'var(--text)' }}>{card.title}</span>
+                          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', width: '100%' }}>
+                            <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                              <TemplateIcon id={card.id} />
+                              <span style={{ fontSize: '14px', fontWeight: 600, color: 'var(--text)' }}>{card.title}</span>
+                            </div>
                             <span style={{ fontSize: '11px', fontFamily: 'monospace', color: 'var(--muted)', backgroundColor: 'var(--bg)', border: '1px solid var(--border)', padding: '1px 6px', borderRadius: '4px' }}>
                               {card.tag}
                             </span>
@@ -1272,13 +1734,15 @@ export const Home = () => {
                 <div style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
                   {filteredWorkspaces.map((ws) => {
                     const isEditing = editingRoomId === ws.roomId;
-                    const langDots = (ws.languages || []).map(getLanguageDot);
+                    const langStats = ws.languageStats && ws.languageStats.length > 0
+                      ? ws.languageStats.map((s) => ({ ...getLanguageDot(s.language), percent: s.percent }))
+                      : (ws.languages || []).map((l) => ({ ...getLanguageDot(l), percent: null as number | null }));
 
                     return (
                       <div
                         key={ws.roomId}
                         onClick={() => {
-                          if (!isEditing) navigate(`/room/${ws.roomId}`);
+                          if (!isEditing) navigate(`/workspace/${ws.roomId}`);
                         }}
                         className={`cs-card ${isEditing ? '' : 'cs-card-interactive'}`}
                         style={{
@@ -1384,20 +1848,32 @@ export const Home = () => {
                                 )}
                               </div>
 
-                              <div style={{ display: 'flex', alignItems: 'center', gap: '12px', flexWrap: 'wrap', fontSize: '12.5px', color: 'var(--muted)' }}>
+                              <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap', fontSize: '12.5px', color: 'var(--muted)' }}>
                                 <span>{ws.fileCount} {ws.fileCount === 1 ? 'file' : 'files'}</span>
                                 {typeof ws.totalBytes === 'number' && (
-                                  <span>{formatBytes(ws.totalBytes)}</span>
+                                  <>
+                                    <span>·</span>
+                                    <span>{formatBytes(ws.totalBytes)}</span>
+                                  </>
                                 )}
-                                {ws.updatedAt && <span>Updated {formatRelativeTime(ws.updatedAt)}</span>}
-                                {langDots.length > 0 && (
-                                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}>
-                                    {langDots.map((dot) => (
-                                      <span key={dot.label} title={dot.label} style={{ display: 'inline-flex', alignItems: 'center' }}>
-                                        <span style={{ width: '7px', height: '7px', borderRadius: '50%', backgroundColor: dot.color }} />
-                                      </span>
-                                    ))}
-                                  </span>
+                                {ws.updatedAt && (
+                                  <>
+                                    <span>·</span>
+                                    <span>Updated {formatRelativeTime(ws.updatedAt)}</span>
+                                  </>
+                                )}
+                                {langStats.length > 0 && ((ws.totalBytes || 0) >= 1024 || ws.fileCount >= 4) && (
+                                  <>
+                                    <span>·</span>
+                                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
+                                      {langStats.map((dot) => (
+                                        <span key={dot.label} style={{ display: 'inline-flex', alignItems: 'center', gap: '5px', fontSize: '12px', color: 'var(--muted)' }}>
+                                          <span style={{ width: '7px', height: '7px', borderRadius: '50%', backgroundColor: dot.color }} />
+                                          <span>{dot.label}{dot.percent !== null ? ` ${dot.percent}%` : ''}</span>
+                                        </span>
+                                      ))}
+                                    </span>
+                                  </>
                                 )}
                               </div>
                             </>
@@ -1407,14 +1883,12 @@ export const Home = () => {
                         {!isEditing && (
                           <div
                             onClick={(e) => e.stopPropagation()}
-                            style={{ display: 'flex', alignItems: 'center', gap: '10px' }}
+                            style={{ display: 'flex', alignItems: 'center', gap: '8px' }}
                           >
-                            <Avatar name={user.name} picture={user.picture} size={24} title={`Owner: ${user.name}`} />
-
                             <button
                               onClick={() => handleCopyLink(ws.roomId)}
-                              className="cs-btn-secondary"
-                              style={{ height: '34px', minWidth: '108px', padding: '0 12px', fontSize: '12.5px' }}
+                              className="cs-btn-ghost"
+                              style={{ height: '34px', minWidth: '96px', padding: '0 10px', fontSize: '12.5px', border: '1px solid var(--border)' }}
                             >
                               {copiedId === ws.roomId ? (
                                 <>
@@ -1426,6 +1900,21 @@ export const Home = () => {
                               ) : (
                                 <span>Copy link</span>
                               )}
+                            </button>
+
+                            <button
+                              onClick={() => navigate(`/workspace/${ws.roomId}`)}
+                              className="cs-btn-secondary"
+                              style={{
+                                height: '34px',
+                                padding: '0 14px',
+                                fontSize: '12.5px',
+                                color: '#C7D2FE',
+                                borderColor: 'rgba(99, 102, 241, 0.45)',
+                                backgroundColor: 'rgba(99, 102, 241, 0.14)'
+                              }}
+                            >
+                              Open →
                             </button>
 
                             <div style={{ position: 'relative' }}>
@@ -1456,7 +1945,7 @@ export const Home = () => {
                                   <button
                                     onClick={() => {
                                       setOpenRowMenuId(null);
-                                      navigate(`/room/${ws.roomId}`);
+                                      navigate(`/workspace/${ws.roomId}`);
                                     }}
                                     className="cs-nav-item"
                                     style={{ width: '100%', padding: '8px 10px', fontSize: '13px', textAlign: 'left' }}
@@ -1512,8 +2001,132 @@ export const Home = () => {
                   })}
                 </div>
               )}
+
+              {!showDashboardSkeleton && sharedWorkspaces.length > 0 && (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: '10px', paddingTop: '6px' }}>
+                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px' }}>
+                    <span style={{ fontSize: '13px', fontWeight: 600, color: 'var(--text)' }}>
+                      Shared with you
+                    </span>
+                    <span style={{ fontSize: '12px', color: 'var(--muted)' }}>
+                      {sharedWorkspaces.length} {sharedWorkspaces.length === 1 ? 'workspace' : 'workspaces'}
+                    </span>
+                  </div>
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
+                    {sharedWorkspaces.map((ws) => (
+                      <div
+                        key={ws.roomId}
+                        onClick={() => navigate(`/workspace/${ws.roomId}`)}
+                        className="cs-card cs-card-interactive"
+                        style={{
+                          padding: '16px 20px',
+                          display: 'flex',
+                          flexWrap: 'wrap',
+                          alignItems: 'center',
+                          justifyContent: 'space-between',
+                          gap: '14px'
+                        }}
+                      >
+                        <div style={{ display: 'flex', flexDirection: 'column', gap: '6px', minWidth: '220px', flex: 1 }}>
+                          <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
+                            <span style={{ fontSize: '15.5px', fontWeight: 600, color: 'var(--text)' }}>
+                              {ws.name}
+                            </span>
+                            <span style={{
+                              fontSize: '11px',
+                              fontWeight: 600,
+                              color: ws.sharedRole === 'editor' ? '#C7D2FE' : 'var(--warning)',
+                              backgroundColor: ws.sharedRole === 'editor' ? 'var(--accent-soft)' : 'var(--warning-soft)',
+                              padding: '2px 8px',
+                              borderRadius: '999px'
+                            }}>
+                              {ws.sharedRole === 'editor' ? 'Can edit' : 'View-only'}
+                            </span>
+                          </div>
+                          <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap', fontSize: '12.5px', color: 'var(--muted)' }}>
+                            <span style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}>
+                              <Avatar name={ws.ownerName} picture={ws.ownerPicture} size={18} />
+                              <span>Owner: {ws.ownerName}</span>
+                            </span>
+                            <span>·</span>
+                            <span>{ws.fileCount} {ws.fileCount === 1 ? 'file' : 'files'}</span>
+                            {typeof ws.totalBytes === 'number' && (
+                              <>
+                                <span>·</span>
+                                <span>{formatBytes(ws.totalBytes)}</span>
+                              </>
+                            )}
+                            {ws.updatedAt && (
+                              <>
+                                <span>·</span>
+                                <span>Updated {formatRelativeTime(ws.updatedAt)}</span>
+                              </>
+                            )}
+                          </div>
+                        </div>
+                        <button
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            navigate(`/workspace/${ws.roomId}`);
+                          }}
+                          className="cs-btn-secondary"
+                          style={{ height: '34px', padding: '0 14px', fontSize: '12.5px' }}
+                        >
+                          Open →
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {!showDashboardSkeleton && workspaces.length > 0 && (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: '10px', paddingTop: '6px' }}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px' }}>
+                    <span style={{ fontSize: '13px', fontWeight: 600, color: 'var(--muted)' }}>
+                      Create a new workspace
+                    </span>
+                    {isLimitReached && (
+                      <span style={{ fontSize: '12px', color: 'var(--muted)' }}>
+                        Limit reached ({workspaces.length} of {maxWorkspaces}) — invite a friend for +1 slot
+                      </span>
+                    )}
+                  </div>
+                  <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(195px, 1fr))', gap: '10px' }}>
+                    {[
+                      { id: 'blank', mode: 'empty' as const, title: 'Blank workspace', desc: 'Empty directory from scratch' },
+                      { id: 'react', mode: 'empty' as const, title: 'React + Vite', desc: 'React app with Vite' },
+                      { id: 'web', mode: 'empty' as const, title: 'HTML, CSS & JS', desc: 'Static web starter' },
+                      { id: 'github', mode: 'github' as const, title: 'Import from GitHub', desc: 'Import a GitHub repository' }
+                    ].map((tpl) => (
+                      <button
+                        key={tpl.id}
+                        disabled={isLimitReached || creationBlocked}
+                        onClick={() => openCreateModal(tpl.mode, tpl.id === 'github' ? 'blank' : tpl.id)}
+                        className={`cs-card ${isLimitReached || creationBlocked ? '' : 'cs-card-interactive'}`}
+                        style={{
+                          padding: '14px',
+                          textAlign: 'left',
+                          display: 'flex',
+                          flexDirection: 'column',
+                          gap: '6px',
+                          opacity: isLimitReached || creationBlocked ? 0.5 : 1,
+                          cursor: isLimitReached || creationBlocked ? 'not-allowed' : 'pointer'
+                        }}
+                      >
+                        <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                          <TemplateIcon id={tpl.id} />
+                          <span style={{ fontSize: '13.5px', fontWeight: 600, color: 'var(--text)' }}>{tpl.title}</span>
+                        </div>
+                        <span style={{ fontSize: '12px', color: 'var(--muted)' }}>{tpl.desc}</span>
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
             </div>
           </main>
+          </div>
         </div>
       )}
 
@@ -1537,67 +2150,85 @@ export const Home = () => {
             style={{
               width: '100%',
               maxWidth: '540px',
-              padding: '24px',
+              padding: 0,
               display: 'flex',
               flexDirection: 'column',
-              gap: '18px',
-              maxHeight: '90vh',
-              overflowY: 'auto'
+              maxHeight: 'calc(100vh - 32px)',
+              overflow: 'hidden'
             }}
           >
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-              <h2 style={{ margin: 0, fontSize: '18px', fontWeight: 600, color: 'var(--text)' }}>
-                New workspace
-              </h2>
-              <button
-                onClick={() => setShowCreateModal(false)}
-                title="Close modal"
-                className="cs-btn-ghost"
-                style={{ width: '32px', height: '32px', padding: 0, fontSize: '18px' }}
-              >
-                ×
-              </button>
+            <div style={{
+              padding: '20px 24px 14px',
+              borderBottom: '1px solid var(--border)',
+              display: 'flex',
+              flexDirection: 'column',
+              gap: '14px',
+              flexShrink: 0
+            }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                <h2 style={{ margin: 0, fontSize: '18px', fontWeight: 600, color: 'var(--text)' }}>
+                  New workspace
+                </h2>
+                <button
+                  onClick={() => setShowCreateModal(false)}
+                  title="Close modal"
+                  className="cs-btn-ghost"
+                  style={{ width: '32px', height: '32px', padding: 0, fontSize: '18px' }}
+                >
+                  ×
+                </button>
+              </div>
+
+              <div style={{
+                display: 'inline-flex',
+                alignSelf: 'flex-start',
+                backgroundColor: 'var(--bg)',
+                border: '1px solid var(--border)',
+                borderRadius: '6px',
+                padding: '3px',
+                gap: '4px'
+              }}>
+                {([
+                  { id: 'empty', label: 'Template' },
+                  { id: 'github', label: 'Import from GitHub' },
+                  { id: 'zip', label: 'Upload ZIP' }
+                ] as const).map((tab) => (
+                  <button
+                    key={tab.id}
+                    onClick={() => {
+                      setCreateMode(tab.id);
+                      setModalError('');
+                      if (tab.id === 'github' && githubConnected && (repos.length === 0 || reposError)) {
+                        fetchRepos();
+                      }
+                    }}
+                    style={{
+                      height: '30px',
+                      padding: '0 12px',
+                      fontSize: '12.5px',
+                      fontWeight: 500,
+                      borderRadius: '4px',
+                      border: 'none',
+                      cursor: 'pointer',
+                      backgroundColor: createMode === tab.id ? 'var(--raised)' : 'transparent',
+                      color: createMode === tab.id ? 'var(--text)' : 'var(--muted)'
+                    }}
+                  >
+                    {tab.label}
+                  </button>
+                ))}
+              </div>
             </div>
 
             <div style={{
-              display: 'inline-flex',
-              alignSelf: 'flex-start',
-              backgroundColor: 'var(--bg)',
-              border: '1px solid var(--border)',
-              borderRadius: '6px',
-              padding: '3px',
-              gap: '4px'
+              padding: '18px 24px',
+              overflowY: 'auto',
+              flex: 1,
+              minHeight: 0,
+              display: 'flex',
+              flexDirection: 'column',
+              gap: '14px'
             }}>
-              {([
-                { id: 'empty', label: 'Template' },
-                { id: 'github', label: 'Import GitHub' },
-                { id: 'zip', label: 'Upload ZIP' }
-              ] as const).map((tab) => (
-                <button
-                  key={tab.id}
-                  onClick={() => {
-                    setCreateMode(tab.id);
-                    setModalError('');
-                    if (tab.id === 'github' && githubConnected && (repos.length === 0 || reposError)) {
-                      fetchRepos();
-                    }
-                  }}
-                  style={{
-                    height: '30px',
-                    padding: '0 12px',
-                    fontSize: '12.5px',
-                    fontWeight: 500,
-                    borderRadius: '4px',
-                    border: 'none',
-                    cursor: 'pointer',
-                    backgroundColor: createMode === tab.id ? 'var(--raised)' : 'transparent',
-                    color: createMode === tab.id ? 'var(--text)' : 'var(--muted)'
-                  }}
-                >
-                  {tab.label}
-                </button>
-              ))}
-            </div>
 
             {createMode === 'empty' ? (
               <div style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}>
@@ -1612,20 +2243,55 @@ export const Home = () => {
                           type="button"
                           onClick={() => setSelectedTemplateId(tpl.id)}
                           style={{
+                            position: 'relative',
                             padding: '10px 12px',
-                            borderRadius: '6px',
+                            borderRadius: '8px',
                             border: `1px solid ${active ? 'var(--accent)' : 'var(--border)'}`,
                             backgroundColor: active ? 'var(--accent-soft)' : 'var(--bg)',
                             color: 'var(--text)',
                             textAlign: 'left',
                             cursor: 'pointer',
                             display: 'flex',
-                            flexDirection: 'column',
-                            gap: '2px'
+                            alignItems: 'center',
+                            gap: '10px'
                           }}
                         >
-                          <span style={{ fontSize: '13px', fontWeight: 600 }}>{tpl.label}</span>
-                          <span style={{ fontSize: '12px', color: 'var(--muted)' }}>{tpl.description}</span>
+                          <div style={{
+                            width: '34px',
+                            height: '34px',
+                            borderRadius: '7px',
+                            backgroundColor: 'var(--surface)',
+                            border: '1px solid var(--border)',
+                            display: 'flex',
+                            alignItems: 'center',
+                            justifyContent: 'center',
+                            flexShrink: 0
+                          }}>
+                            <TemplateIcon id={tpl.id} />
+                          </div>
+                          <div style={{ display: 'flex', flexDirection: 'column', gap: '2px', minWidth: 0, paddingRight: '18px' }}>
+                            <span style={{ fontSize: '13px', fontWeight: 600 }}>{tpl.label}</span>
+                            <span style={{ fontSize: '12px', color: 'var(--muted)' }}>{tpl.description}</span>
+                          </div>
+                          {active && (
+                            <span style={{
+                              position: 'absolute',
+                              top: '8px',
+                              right: '8px',
+                              width: '16px',
+                              height: '16px',
+                              borderRadius: '50%',
+                              backgroundColor: 'var(--accent)',
+                              color: '#FFFFFF',
+                              display: 'inline-flex',
+                              alignItems: 'center',
+                              justifyContent: 'center',
+                              fontSize: '10px',
+                              fontWeight: 700
+                            }}>
+                              ✓
+                            </span>
+                          )}
                         </button>
                       );
                     })}
@@ -1642,6 +2308,7 @@ export const Home = () => {
                     type="text"
                     placeholder="e.g. react-interview-prep"
                     value={workspaceName}
+                    onBlur={() => setNameTouched(true)}
                     onChange={(e) => {
                       setWorkspaceName(e.target.value);
                       setModalError('');
@@ -1653,11 +2320,13 @@ export const Home = () => {
                       height: '40px',
                       padding: '0 12px',
                       fontSize: '14px',
-                      borderColor: nameValidationError ? 'var(--danger)' : undefined
+                      borderColor: (nameValidationError || (nameTouched && !workspaceName.trim())) ? 'var(--danger)' : undefined
                     }}
                   />
-                  {nameValidationError ? (
-                    <span style={{ fontSize: '12px', color: 'var(--danger)' }}>{nameValidationError}</span>
+                  {(nameValidationError || (nameTouched && !workspaceName.trim())) ? (
+                    <span style={{ fontSize: '12px', color: 'var(--danger)' }}>
+                      {nameValidationError || 'Workspace name is required'}
+                    </span>
                   ) : (
                     <span style={{ fontSize: '12px', color: 'var(--muted)' }}>
                       Letters, numbers, spaces, hyphens and underscores
@@ -1669,22 +2338,50 @@ export const Home = () => {
               <div style={{ display: 'flex', flexDirection: 'column', gap: '14px' }}>
                 <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
                   <label htmlFor="zip-file-input" style={{ fontSize: '13px', fontWeight: 500, color: 'var(--text)' }}>
-                    Select ZIP archive (max 10 MB)
+                    ZIP archive
                   </label>
                   <input
+                    ref={zipInputRef}
                     id="zip-file-input"
                     type="file"
                     accept=".zip"
                     onChange={(e) => handleZipFileSelect(e.target.files?.[0] || null)}
-                    className="cs-input"
-                    style={{ padding: '8px 10px', fontSize: '13px' }}
+                    style={{ display: 'none' }}
                   />
-                  {zipFileName && (
-                    <div style={{ fontSize: '12.5px', color: 'var(--muted)' }}>
-                      {zipFiles.filter((f) => f.type === 'file').length} files · {formatBytes(zipTotalBytes)} of 10 MB
-                      {zipSkippedCount > 0 ? ` (${zipSkippedCount} ignored/binary skipped)` : ''}
-                    </div>
-                  )}
+                  <button
+                    type="button"
+                    onClick={() => zipInputRef.current?.click()}
+                    onDragOver={(e) => {
+                      e.preventDefault();
+                      setIsZipDragOver(true);
+                    }}
+                    onDragLeave={() => setIsZipDragOver(false)}
+                    onDrop={(e) => {
+                      e.preventDefault();
+                      setIsZipDragOver(false);
+                      const dropped = e.dataTransfer.files?.[0] || null;
+                      if (dropped) handleZipFileSelect(dropped);
+                    }}
+                    className="cs-dropzone"
+                    style={{
+                      borderColor: isZipDragOver ? 'var(--accent)' : undefined,
+                      backgroundColor: isZipDragOver ? 'var(--accent-soft)' : undefined
+                    }}
+                  >
+                    <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="var(--accent)" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+                      <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+                      <polyline points="17 8 12 3 7 8" />
+                      <line x1="12" y1="3" x2="12" y2="15" />
+                    </svg>
+                    <span style={{ fontSize: '13px', fontWeight: 500, color: 'var(--text)' }}>
+                      {zipFileName ? zipFileName : 'Drop a .zip archive here, or click to browse'}
+                    </span>
+                    <span style={{ fontSize: '12px', color: 'var(--muted)' }}>
+                      {zipFileName
+                        ? `${zipFiles.filter((f) => f.type === 'file').length} files · ${formatBytes(zipTotalBytes)}${zipSkippedCount > 0 ? ` (${zipSkippedCount} skipped)` : ''} · Click or drop to replace`
+                        : `ZIP archive · up to ${formatBytes(remainingStorageBytes)} remaining (${totalStorageMb} MB ${isPlus ? 'Plus' : 'Free'} plan).`}
+                    </span>
+                  </button>
                 </div>
 
                 <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
@@ -1696,6 +2393,7 @@ export const Home = () => {
                     type="text"
                     placeholder="e.g. my-uploaded-project"
                     value={workspaceName}
+                    onBlur={() => setNameTouched(true)}
                     onChange={(e) => {
                       setWorkspaceName(e.target.value);
                       setModalError('');
@@ -1706,13 +2404,47 @@ export const Home = () => {
                       height: '40px',
                       padding: '0 12px',
                       fontSize: '14px',
-                      borderColor: nameValidationError ? 'var(--danger)' : undefined
+                      borderColor: (nameValidationError || (nameTouched && !workspaceName.trim())) ? 'var(--danger)' : undefined
                     }}
                   />
-                  {nameValidationError && (
-                    <span style={{ fontSize: '12px', color: 'var(--danger)' }}>{nameValidationError}</span>
+                  {(nameValidationError || (nameTouched && !workspaceName.trim())) && (
+                    <span style={{ fontSize: '12px', color: 'var(--danger)' }}>
+                      {nameValidationError || 'Workspace name is required'}
+                    </span>
                   )}
                 </div>
+              </div>
+            ) : (githubExpired || reposNeedsReconnect) ? (
+              <div style={{
+                padding: '22px',
+                backgroundColor: 'var(--warning-soft)',
+                border: '1px solid rgba(251, 191, 36, 0.38)',
+                borderRadius: '10px',
+                display: 'flex',
+                flexDirection: 'column',
+                alignItems: 'center',
+                textAlign: 'center',
+                gap: '10px'
+              }}>
+                <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="var(--warning)" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                  <path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z" />
+                  <line x1="12" y1="9" x2="12" y2="13" />
+                  <line x1="12" y1="17" x2="12.01" y2="17" />
+                </svg>
+                <div style={{ fontSize: '14.5px', fontWeight: 600, color: 'var(--text)' }}>
+                  GitHub connection expired{githubUsername ? ` (@${githubUsername})` : ''}
+                </div>
+                <div style={{ fontSize: '12.5px', color: 'var(--muted)', maxWidth: '340px' }}>
+                  Reconnect your GitHub account to load repositories and push commits.
+                </div>
+                <button
+                  type="button"
+                  onClick={handleConnectGithub}
+                  className="cs-btn-primary"
+                  style={{ height: '38px', padding: '0 18px', fontSize: '13px', marginTop: '4px' }}
+                >
+                  Reconnect GitHub
+                </button>
               </div>
             ) : !githubConnected ? (
               <div style={{
@@ -1730,7 +2462,7 @@ export const Home = () => {
                   Connect GitHub to import repositories
                 </div>
                 <div style={{ fontSize: '12.5px', color: 'var(--muted)' }}>
-                  Import public or private repositories up to 10 MB and push commits back.
+                  Import public or private repositories within your remaining storage ({formatBytes(remainingStorageBytes)} left) and push commits back.
                 </div>
                 <button
                   onClick={handleConnectGithub}
@@ -1932,8 +2664,8 @@ export const Home = () => {
                       id="branch-select"
                       value={selectedBranch}
                       onChange={(e) => setSelectedBranch(e.target.value)}
-                      className="cs-input"
-                      style={{ width: '100%', height: '40px', padding: '0 10px', fontSize: '13px', fontFamily: 'monospace', backgroundColor: 'var(--bg)' }}
+                      className="cs-select"
+                      style={{ width: '100%', height: '40px', fontSize: '13px', fontFamily: 'monospace' }}
                     >
                       {(branches.includes(selectedBranch) ? branches : [selectedBranch, ...branches]).map((b) => (
                         <option key={b} value={b}>{b}</option>
@@ -1990,7 +2722,7 @@ export const Home = () => {
                       <>
                         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px' }}>
                           <span style={{ color: importPreview.exceedsLimit ? 'var(--danger)' : 'var(--text)', fontWeight: 500 }}>
-                            {formatBytes(importPreview.totalBytes)} of 10 MB ({importPreview.fileCount} files)
+                            {formatBytes(importPreview.totalBytes)} of {formatBytes(importPreview.maxBytes)} remaining ({importPreview.fileCount} files)
                           </span>
                           {importPreview.skippedCount > 0 && (
                             <span style={{ color: 'var(--muted)', fontSize: '12px' }}>
@@ -1998,9 +2730,12 @@ export const Home = () => {
                             </span>
                           )}
                         </div>
+                        {importPreview.limitReason && (
+                          <div style={{ fontSize: '12px', color: 'var(--danger)' }}>{importPreview.limitReason}</div>
+                        )}
                         <div style={{ width: '100%', height: '6px', backgroundColor: 'var(--surface)', borderRadius: '999px', overflow: 'hidden' }}>
                           <div style={{
-                            width: `${Math.min(100, (importPreview.totalBytes / importPreview.maxBytes) * 100)}%`,
+                            width: `${importPreview.maxBytes <= 0 ? (importPreview.totalBytes > 0 ? 100 : 0) : Math.min(100, (importPreview.totalBytes / importPreview.maxBytes) * 100)}%`,
                             height: '100%',
                             backgroundColor: importPreview.exceedsLimit ? 'var(--danger)' : 'var(--accent)',
                             transition: 'width 0.2s ease'
@@ -2016,8 +2751,17 @@ export const Home = () => {
             {modalError && (
               <div style={{ fontSize: '12.5px', color: 'var(--danger)' }}>{modalError}</div>
             )}
+            </div>
 
-            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '8px', paddingTop: '4px' }}>
+            <div style={{
+              padding: '14px 24px 18px',
+              borderTop: '1px solid var(--border)',
+              backgroundColor: 'var(--surface)',
+              display: 'flex',
+              justifyContent: 'flex-end',
+              gap: '8px',
+              flexShrink: 0
+            }}>
               <button
                 onClick={() => setShowCreateModal(false)}
                 className="cs-btn-secondary"
@@ -2031,17 +2775,28 @@ export const Home = () => {
                   disabled={
                     isCreating ||
                     Boolean(validateWorkspaceName(workspaceName, true)) ||
-                    (createMode === 'zip' && (zipFiles.length === 0 || zipTotalBytes > 10 * 1024 * 1024))
+                    (createMode === 'zip' && (
+                      zipFiles.length === 0 ||
+                      zipTotalBytes > remainingStorageBytes
+                    ))
                   }
                   className="cs-btn-primary"
                   style={{ height: '38px', padding: '0 18px', fontSize: '13px' }}
                 >
                   {isCreating ? 'Creating...' : 'Create workspace'}
                 </button>
-              ) : githubConnected ? (
+              ) : (githubConnected && !githubExpired && !reposNeedsReconnect) ? (
                 <button
                   onClick={handleImportGithub}
-                  disabled={isCreating || !effectiveGithubRepo || isPreviewLoading || Boolean(importPreview?.exceedsLimit) || Boolean(nameValidationError)}
+                  disabled={
+                    isCreating ||
+                    !effectiveGithubRepo ||
+                    !effectiveGithubRepo.includes('/') ||
+                    isPreviewLoading ||
+                    Boolean(previewError) ||
+                    Boolean(importPreview?.exceedsLimit) ||
+                    Boolean(nameValidationError)
+                  }
                   className="cs-btn-primary"
                   style={{ height: '38px', padding: '0 18px', fontSize: '13px' }}
                 >
@@ -2058,7 +2813,7 @@ export const Home = () => {
       <ConfirmModal
         open={Boolean(deleteTarget)}
         title="Delete workspace"
-        description={`Are you sure you want to permanently delete "${deleteTarget?.name || ''}"? All files in this workspace will be removed from the database.`}
+        description={`Are you sure you want to permanently delete "${deleteTarget?.name || ''}"? All files in this workspace will be removed.`}
         confirmLabel="Delete workspace"
         onConfirm={confirmDeleteWorkspace}
         onCancel={() => setDeleteTarget(null)}
@@ -2070,6 +2825,117 @@ export const Home = () => {
         onFinish={handleFinishTour}
         onSkip={handleFinishTour}
       />
+
+      {showPlansModal && (
+        <div
+          onClick={() => setShowPlansModal(false)}
+          style={{
+            position: 'fixed',
+            inset: 0,
+            backgroundColor: 'rgba(0, 0, 0, 0.72)',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            padding: '20px',
+            zIndex: 1400
+          }}
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="cs-modal"
+            style={{ width: '100%', maxWidth: '620px', padding: '24px', borderRadius: '12px', display: 'flex', flexDirection: 'column', gap: '18px' }}
+          >
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+              <div>
+                <h3 style={{ margin: 0, fontSize: '18px', fontWeight: 600 }}>CoSync Plans & Quotas</h3>
+                <p style={{ margin: '4px 0 0', fontSize: '13px', color: 'var(--muted)' }}>
+                  Workspace slots and cloud storage allowances.
+                </p>
+              </div>
+              <button onClick={() => setShowPlansModal(false)} className="cs-btn-ghost" style={{ width: '30px', height: '30px', padding: 0, fontSize: '18px' }}>×</button>
+            </div>
+
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(230px, 1fr))', gap: '12px' }}>
+              <div className="cs-card" style={{ padding: '18px', backgroundColor: 'var(--bg)', borderColor: !isPlus ? 'var(--accent)' : 'var(--border)', display: 'flex', flexDirection: 'column', gap: '10px' }}>
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+                  <span style={{ fontSize: '15px', fontWeight: 600 }}>Free plan</span>
+                  {!isPlus && (
+                    <span style={{ fontSize: '11px', fontWeight: 600, color: '#C7D2FE', backgroundColor: 'var(--accent-soft)', padding: '2px 8px', borderRadius: '999px' }}>
+                      Current plan
+                    </span>
+                  )}
+                </div>
+                <div style={{ fontSize: '12.5px', color: 'var(--muted)', display: 'flex', flexDirection: 'column', gap: '6px', lineHeight: 1.5 }}>
+                  <span>• {baseWorkspacesLimit} workspaces included</span>
+                  <span>• Up to +{maxReferralBonus} extra slots via friend invites ({baseWorkspacesLimit + maxReferralBonus} total)</span>
+                  <span>• {freeTotalStorageMb} MB total cloud storage</span>
+                </div>
+              </div>
+
+              <div className="cs-card" style={{ padding: '18px', backgroundColor: 'var(--bg)', borderColor: isPlus ? 'var(--accent)' : 'var(--border)', display: 'flex', flexDirection: 'column', gap: '10px' }}>
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+                  <span style={{ fontSize: '15px', fontWeight: 600 }}>Plus plan</span>
+                  {isPlus && (
+                    <span style={{ fontSize: '11px', fontWeight: 600, color: '#C7D2FE', backgroundColor: 'var(--accent-soft)', padding: '2px 8px', borderRadius: '999px' }}>
+                      Current plan
+                    </span>
+                  )}
+                </div>
+                <div style={{ fontSize: '12.5px', color: 'var(--muted)', display: 'flex', flexDirection: 'column', gap: '6px', lineHeight: 1.5 }}>
+                  <span>• Unlimited workspaces</span>
+                  <span>• {plusTotalStorageMb} MB total cloud storage</span>
+                  <span>• Full remaining storage usable per workspace</span>
+                </div>
+              </div>
+            </div>
+
+            <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
+              <button onClick={() => setShowPlansModal(false)} className="cs-btn-secondary" style={{ height: '36px', padding: '0 16px', fontSize: '13px' }}>
+                Close
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {legalModal && (
+        <div
+          onClick={() => setLegalModal(null)}
+          style={{
+            position: 'fixed',
+            inset: 0,
+            backgroundColor: 'rgba(0, 0, 0, 0.72)',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            padding: '20px',
+            zIndex: 1400
+          }}
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="cs-modal"
+            style={{ width: '100%', maxWidth: '460px', padding: '24px', display: 'flex', flexDirection: 'column', gap: '14px' }}
+          >
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+              <h3 style={{ margin: 0, fontSize: '16px', fontWeight: 600 }}>
+                {legalModal === 'privacy' ? 'Privacy Policy' : 'Terms of Service'}
+              </h3>
+              <button onClick={() => setLegalModal(null)} className="cs-btn-ghost" style={{ width: '28px', height: '28px', padding: 0 }}>×</button>
+            </div>
+            <p style={{ margin: 0, fontSize: '13.5px', color: 'var(--muted)', lineHeight: 1.6 }}>
+              {legalModal === 'privacy'
+                ? 'CoSync stores your profile identity (name, email, avatar) from Google Sign-In along with workspace files and optional GitHub OAuth credentials strictly to sync and serve your editing sessions. We do not sell user data or code.'
+                : `Free plan accounts include ${baseWorkspacesLimit} workspaces (expandable via friend invites) and up to ${freeTotalStorageMb} MB total cloud storage (${plusTotalStorageMb} MB on Plus). You retain full ownership of all code you create, import, or push to GitHub.`}
+            </p>
+            <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
+              <button onClick={() => setLegalModal(null)} className="cs-btn-secondary" style={{ height: '34px', padding: '0 14px', fontSize: '13px' }}>
+                Close
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };
