@@ -241,20 +241,31 @@ const IGNORED_EXACT_NAMES = new Set([
 ]);
 
 const BINARY_EXTENSIONS = new Set([
-  'png', 'jpg', 'jpeg', 'gif', 'webp', 'ico', 'svg', 'bmp', 'pdf',
-  'zip', 'tar', 'gz', 'rar', '7z', 'exe', 'dll', 'so', 'dylib',
+  'png', 'jpg', 'jpeg', 'gif', 'webp', 'ico', 'svg', 'bmp', 'avif', 'heic', 'heif', 'tif', 'tiff',
+  'pdf', 'doc', 'docx', 'xls', 'xlsx', 'xlsm', 'ppt', 'pptx',
+  'zip', 'tar', 'gz', 'rar', '7z', 'exe', 'dll', 'so', 'dylib', 'wasm', 'pyc', 'pyo', 'class', 'jar',
+  'sqlite', 'sqlite3', 'db', 'bin', 'dat',
   'woff', 'woff2', 'ttf', 'eot', 'otf', 'mp4', 'mp3', 'wav', 'avi', 'mov'
 ]);
 
-const shouldSkipGitHubPath = (itemPath: string, size?: number, maxSingleBytes = PLUS_TOTAL_STORAGE_MB * 1024 * 1024) => {
+const classifyGitHubSkipReason = (
+  itemPath: string,
+  size?: number,
+  maxSingleBytes = PLUS_TOTAL_STORAGE_MB * 1024 * 1024
+): 'ignoredPaths' | 'binaryFiles' | 'oversizedFiles' | null => {
   const parts = itemPath.split('/');
-  if (parts.some((p) => IGNORED_EXACT_NAMES.has(p))) return true;
-  if (IGNORED_PATH_PREFIXES.some((prefix) => itemPath.startsWith(prefix))) return true;
+  if (parts.some((p) => IGNORED_EXACT_NAMES.has(p))) return 'ignoredPaths';
+  if (IGNORED_PATH_PREFIXES.some((prefix) => itemPath.startsWith(prefix))) return 'ignoredPaths';
   const ext = itemPath.split('.').pop()?.toLowerCase() || '';
-  if (BINARY_EXTENSIONS.has(ext)) return true;
-  if (typeof size === 'number' && size > maxSingleBytes) return true;
-  return false;
+  if (BINARY_EXTENSIONS.has(ext)) return 'binaryFiles';
+  if (typeof size === 'number' && size > maxSingleBytes) return 'oversizedFiles';
+  return null;
 };
+
+const shouldSkipGitHubPath = (itemPath: string, size?: number, maxSingleBytes = PLUS_TOTAL_STORAGE_MB * 1024 * 1024) =>
+  classifyGitHubSkipReason(itemPath, size, maxSingleBytes) !== null;
+
+const createShareCode = () => crypto.randomBytes(6).toString('base64url');
 
 class GithubApiError extends Error {
   status: number;
@@ -455,29 +466,50 @@ const getUserRoomAccess = (
 
 const formatRoomSummary = (room: {
   roomId: string;
+  shareCode?: string | null;
   name?: string;
   githubRepo?: string;
   githubBranch?: string;
   isPinned?: boolean;
+  isArchived?: boolean;
+  isSample?: boolean;
   shareVisibility?: string;
   shareRole?: string;
+  invitedEmails?: string[];
+  createdBy?: unknown;
+  lastOpenedByName?: string | null;
+  lastOpenedAt?: Date | null;
   lastEditedAt?: Date;
   updatedAt?: Date;
   files: Array<{ type?: string; language?: string; content?: string }>;
-}) => ({
-  roomId: room.roomId,
-  name: room.name || 'Untitled Workspace',
-  githubRepo: room.githubRepo || '',
-  githubBranch: room.githubBranch || '',
-  isPinned: Boolean(room.isPinned),
-  shareVisibility: room.shareVisibility || 'signed-in',
-  shareRole: room.shareRole || 'editor',
-  fileCount: room.files.filter((f) => f.type !== 'folder').length,
-  totalBytes: getRoomTotalBytes(room.files),
-  languages: getRoomLanguages(room.files),
-  languageStats: getRoomLanguageStats(room.files),
-  updatedAt: room.lastEditedAt || room.updatedAt
-});
+}) => {
+  const ownerObj =
+    room.createdBy && typeof room.createdBy === 'object' && 'name' in (room.createdBy as Record<string, unknown>)
+      ? (room.createdBy as { name?: string })
+      : null;
+
+  return {
+    roomId: room.roomId,
+    shareCode: room.shareCode || room.roomId,
+    name: room.name || 'Untitled Workspace',
+    ownerName: ownerObj?.name || '',
+    githubRepo: room.githubRepo || '',
+    githubBranch: room.githubBranch || '',
+    isPinned: Boolean(room.isPinned),
+    isArchived: Boolean(room.isArchived),
+    isSample: Boolean(room.isSample),
+    shareVisibility: room.shareVisibility || 'invited',
+    shareRole: room.shareRole || 'viewer',
+    collaboratorCount: Array.isArray(room.invitedEmails) ? room.invitedEmails.length : 0,
+    lastOpenedByName: room.lastOpenedByName || '',
+    lastOpenedAt: room.lastOpenedAt || null,
+    fileCount: room.files.filter((f) => f.type !== 'folder').length,
+    totalBytes: getRoomTotalBytes(room.files),
+    languages: getRoomLanguages(room.files),
+    languageStats: getRoomLanguageStats(room.files),
+    updatedAt: room.lastEditedAt || room.updatedAt
+  };
+};
 
 const handleGithubRouteError = (res: Response, error: unknown, fallbackMessage: string) => {
   if (error instanceof GithubApiError && error.status === 401) {
@@ -600,6 +632,53 @@ app.get('/', (req, res) => {
   res.send('Hello from the CoSync Backend!');
 });
 
+const issueAuthSession = (
+  user: {
+    _id: mongoose.Types.ObjectId | string;
+    name: string;
+    email: string;
+    picture?: string;
+    role?: string;
+    plan?: string;
+    extraWorkspaceSlots?: number;
+    referralCode?: string | null;
+    referralBonusWorkspaces?: number;
+    hasCompletedTour?: boolean;
+  },
+  limits: ReturnType<typeof getEffectiveLimits>
+) => {
+  const adminFlag = isAdminRecord(user);
+  const plusFlag = isPlusRecord(user);
+  const token = jwt.sign(
+    {
+      userId: user._id.toString(),
+      name: user.name,
+      email: user.email,
+      picture: user.picture || '',
+      isAdmin: adminFlag
+    },
+    JWT_SECRET,
+    { expiresIn: '7d' }
+  );
+
+  return {
+    token,
+    user: {
+      id: user._id.toString(),
+      name: user.name,
+      email: user.email,
+      picture: user.picture || '',
+      role: adminFlag ? 'admin' : 'user',
+      plan: plusFlag ? 'plus' : 'free',
+      isAdmin: adminFlag,
+      extraWorkspaceSlots: Math.max(0, user.extraWorkspaceSlots || 0),
+      referralCode: user.referralCode || '',
+      referralBonusWorkspaces: Math.min(limits.maxInviteBonus, user.referralBonusWorkspaces || 0),
+      hasCompletedTour: Boolean(user.hasCompletedTour)
+    }
+  };
+};
+
 app.post('/api/auth/google', async (req, res) => {
   try {
     const { credential, referralCode } = req.body;
@@ -643,6 +722,10 @@ app.post('/api/auth/google', async (req, res) => {
 
     let user = await UserModel.findOne({ googleId: payload.sub });
     if (!user) {
+      user = await UserModel.findOne({ email: new RegExp(`^${escapeRegex(normalizedEmail)}$`, 'i') });
+    }
+
+    if (!user) {
       if (settings.pauseNewSignups && !isSuperAdmin) {
         res.status(403).json({ error: 'New signups are temporarily paused.' });
         return;
@@ -654,7 +737,7 @@ app.post('/api/auth/google', async (req, res) => {
       user = await UserModel.create({
         googleId: payload.sub,
         name: payload.name || payload.email.split('@')[0],
-        email: payload.email,
+        email: normalizedEmail,
         picture: payload.picture || '',
         role: isSuperAdmin ? 'admin' : 'user',
         plan: isSuperAdmin ? 'plus' : 'free',
@@ -674,6 +757,9 @@ app.post('/api/auth/google', async (req, res) => {
         res.status(403).json({ error: `Your account has been suspended by an administrator.${reasonSuffix}` });
         return;
       }
+      if (!user.googleId) {
+        user.googleId = payload.sub;
+      }
       user.name = payload.name || user.name;
       user.picture = payload.picture || user.picture;
       user.lastActiveAt = new Date();
@@ -689,39 +775,151 @@ app.post('/api/auth/google', async (req, res) => {
       await user.save();
     }
 
-    const adminFlag = isAdminRecord(user);
-    const plusFlag = isPlusRecord(user);
-    const token = jwt.sign(
-      {
-        userId: user._id.toString(),
-        name: user.name,
-        email: user.email,
-        picture: user.picture,
-        isAdmin: adminFlag
-      },
-      JWT_SECRET,
-      { expiresIn: '7d' }
+    await recordAuditLog(
+      { userId: user._id.toString(), name: user.name, email: user.email },
+      'user_sign_in',
+      'user',
+      user._id.toString(),
+      user.name,
+      'Signed in with Google'
     );
 
-    res.json({
-      token,
-      user: {
-        id: user._id.toString(),
-        name: user.name,
-        email: user.email,
-        picture: user.picture,
-        role: adminFlag ? 'admin' : 'user',
-        plan: plusFlag ? 'plus' : 'free',
-        isAdmin: adminFlag,
-        extraWorkspaceSlots: Math.max(0, user.extraWorkspaceSlots || 0),
-        referralCode: user.referralCode,
-        referralBonusWorkspaces: Math.min(limits.maxInviteBonus, user.referralBonusWorkspaces || 0),
-        hasCompletedTour: Boolean(user.hasCompletedTour)
-      }
-    });
+    res.json(issueAuthSession(user, limits));
   } catch (error) {
     console.error('Google auth error:', error);
     res.status(401).json({ error: 'Google authentication failed' });
+  }
+});
+
+app.post('/api/auth/github', async (req, res) => {
+  try {
+    const { code, referralCode } = req.body;
+    if (!code) {
+      res.status(400).json({ error: 'Missing GitHub authorization code' });
+      return;
+    }
+    if (!GITHUB_CLIENT_ID || !GITHUB_CLIENT_SECRET) {
+      res.status(500).json({ error: 'GitHub OAuth is not configured on the server' });
+      return;
+    }
+    if (mongoose.connection.readyState !== 1) {
+      res.status(503).json({ error: 'Database is connecting. Please try again in a few seconds.' });
+      return;
+    }
+
+    const tokenRes = await fetch('https://github.com/login/oauth/access_token', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json'
+      },
+      body: JSON.stringify({
+        client_id: GITHUB_CLIENT_ID,
+        client_secret: GITHUB_CLIENT_SECRET,
+        code
+      })
+    });
+    const tokenData = await tokenRes.json();
+    if (!tokenData.access_token) {
+      res.status(400).json({ error: tokenData.error_description || 'Failed to exchange GitHub code' });
+      return;
+    }
+
+    const ghUser = await githubFetch('https://api.github.com/user', tokenData.access_token);
+    const githubIdStr = ghUser?.id ? String(ghUser.id) : '';
+    let resolvedEmail = typeof ghUser?.email === 'string' && ghUser.email.trim() ? ghUser.email.trim().toLowerCase() : '';
+
+    if (!resolvedEmail) {
+      try {
+        const emailsList = await githubFetch('https://api.github.com/user/emails', tokenData.access_token);
+        if (Array.isArray(emailsList)) {
+          const primaryVerified = emailsList.find((e: { primary?: boolean; verified?: boolean; email?: string }) => e.primary && e.verified && e.email);
+          const anyVerified = emailsList.find((e: { verified?: boolean; email?: string }) => e.verified && e.email);
+          resolvedEmail = (primaryVerified?.email || anyVerified?.email || '').trim().toLowerCase();
+        }
+      } catch {
+      }
+    }
+
+    if (!githubIdStr || !resolvedEmail) {
+      res.status(400).json({ error: 'A verified GitHub email is required to sign in.' });
+      return;
+    }
+
+    const isSuperAdmin = resolvedEmail === SUPER_ADMIN_EMAIL;
+    const settings = await getSystemSettings();
+    const limits = getEffectiveLimits(settings);
+
+    let user = await UserModel.findOne({ githubId: githubIdStr });
+    if (!user) {
+      user = await UserModel.findOne({ email: new RegExp(`^${escapeRegex(resolvedEmail)}$`, 'i') });
+    }
+
+    if (!user) {
+      if (settings.pauseNewSignups && !isSuperAdmin) {
+        res.status(403).json({ error: 'New signups are temporarily paused.' });
+        return;
+      }
+      const cleanRef = typeof referralCode === 'string' ? referralCode.trim().toLowerCase() : '';
+      const referrer = cleanRef ? await UserModel.findOne({ referralCode: cleanRef }) : null;
+
+      user = await UserModel.create({
+        githubId: githubIdStr,
+        githubUsername: ghUser.login || '',
+        githubAccessToken: tokenData.access_token,
+        name: ghUser.name || ghUser.login || resolvedEmail.split('@')[0],
+        email: resolvedEmail,
+        picture: ghUser.avatar_url || '',
+        role: isSuperAdmin ? 'admin' : 'user',
+        plan: isSuperAdmin ? 'plus' : 'free',
+        referralCode: crypto.randomBytes(4).toString('hex'),
+        referredBy: referrer ? referrer._id : null,
+        lastActiveAt: new Date(),
+        hasCompletedTour: false
+      });
+
+      if (referrer && (referrer.referralBonusWorkspaces || 0) < limits.maxInviteBonus) {
+        referrer.referralBonusWorkspaces = (referrer.referralBonusWorkspaces || 0) + 1;
+        await referrer.save();
+      }
+    } else {
+      if (user.isSuspended && !isSuperAdmin) {
+        const reasonSuffix = user.suspensionReason ? ` Reason: ${user.suspensionReason}` : '';
+        res.status(403).json({ error: `Your account has been suspended by an administrator.${reasonSuffix}` });
+        return;
+      }
+      user.githubId = githubIdStr;
+      user.githubUsername = ghUser.login || user.githubUsername || '';
+      user.githubAccessToken = tokenData.access_token;
+      if (!user.picture && ghUser.avatar_url) {
+        user.picture = ghUser.avatar_url;
+      }
+      user.lastActiveAt = new Date();
+      if (isSuperAdmin && user.role !== 'admin') {
+        user.role = 'admin';
+      }
+      if (isSuperAdmin && user.plan !== 'plus') {
+        user.plan = 'plus';
+      }
+      if (!user.referralCode) {
+        user.referralCode = crypto.randomBytes(4).toString('hex');
+      }
+      await user.save();
+    }
+
+    await recordAuditLog(
+      { userId: user._id.toString(), name: user.name, email: user.email },
+      'user_sign_in',
+      'user',
+      user._id.toString(),
+      user.name,
+      `Signed in with GitHub (@${user.githubUsername || 'github'})`
+    );
+
+    res.json(issueAuthSession(user, limits));
+  } catch (error) {
+    console.error('GitHub auth error:', error);
+    res.status(500).json({ error: error instanceof Error ? error.message : 'GitHub sign-in failed' });
   }
 });
 
@@ -762,17 +960,64 @@ app.get('/api/rooms', requireAuth, async (req: AuthenticatedRequest, res) => {
     }
     const lowerEmail = req.user!.email.trim().toLowerCase();
     const [userRooms, sharedRoomsDocs, quotaInfo] = await Promise.all([
-      RoomModel.find({ createdBy: req.user!.userId }).sort({ isPinned: -1, lastEditedAt: -1, updatedAt: -1 }),
+      RoomModel.find({ createdBy: req.user!.userId })
+        .sort({ isPinned: -1, lastEditedAt: -1, updatedAt: -1 })
+        .populate('createdBy', 'name'),
       RoomModel.find({
         createdBy: { $ne: req.user!.userId },
-        invitedEmails: lowerEmail
+        invitedEmails: lowerEmail,
+        isArchived: { $ne: true }
       })
         .sort({ lastEditedAt: -1, updatedAt: -1 })
         .populate('createdBy', 'name picture'),
       ensureUserReferralAndLimit(req.user!.userId)
     ]);
 
-    const mappedOwned = userRooms.map(formatRoomSummary);
+    for (const r of userRooms) {
+      if (!r.shareCode) {
+        r.shareCode = createShareCode();
+        RoomModel.updateOne({ _id: r._id }, { $set: { shareCode: r.shareCode } }).catch(() => {});
+      }
+    }
+    for (const r of sharedRoomsDocs) {
+      if (!r.shareCode) {
+        r.shareCode = createShareCode();
+        RoomModel.updateOne({ _id: r._id }, { $set: { shareCode: r.shareCode } }).catch(() => {});
+      }
+    }
+
+    const allCollabEmails = Array.from(
+      new Set(
+        [...userRooms, ...sharedRoomsDocs]
+          .flatMap((r) => (Array.isArray(r.invitedEmails) ? r.invitedEmails : []))
+          .map((e) => String(e).trim().toLowerCase())
+          .filter(Boolean)
+      )
+    );
+    const collabUsers = allCollabEmails.length > 0
+      ? await UserModel.find({ email: { $in: allCollabEmails } }).select('email name picture').lean()
+      : [];
+    const collabMap = new Map<string, { name: string; picture: string }>();
+    for (const u of collabUsers) {
+      if (u.email) {
+        collabMap.set(u.email.trim().toLowerCase(), {
+          name: u.name || u.email.split('@')[0] || 'Collaborator',
+          picture: u.picture || ''
+        });
+      }
+    }
+
+    const resolveRoomCollaborators = (invitedEmails?: string[]) =>
+      (Array.isArray(invitedEmails) ? invitedEmails : [])
+        .map((email) => {
+          const clean = String(email).trim().toLowerCase();
+          return collabMap.get(clean) || { name: clean.split('@')[0] || 'Collaborator', picture: '' };
+        });
+
+    const mappedOwned = userRooms.map((r) => ({
+      ...formatRoomSummary(r),
+      collaborators: resolveRoomCollaborators(r.invitedEmails)
+    }));
     const totalStorageBytes = mappedOwned.reduce((sum, r) => sum + (r.totalBytes || 0), 0);
     const mappedShared = sharedRoomsDocs.map((room) => {
       const ownerDoc = room.createdBy as unknown as { name?: string; picture?: string } | null;
@@ -780,7 +1025,8 @@ app.get('/api/rooms', requireAuth, async (req: AuthenticatedRequest, res) => {
         ...formatRoomSummary(room),
         ownerName: ownerDoc?.name || 'Collaborator',
         ownerPicture: ownerDoc?.picture || '',
-        sharedRole: room.shareRole === 'viewer' ? 'viewer' : 'editor'
+        sharedRole: room.shareRole === 'viewer' ? 'viewer' : 'editor',
+        collaborators: resolveRoomCollaborators(room.invitedEmails)
       };
     });
 
@@ -1051,11 +1297,14 @@ app.post('/api/github/preview-import', requireAuth, async (req: AuthenticatedReq
     let fileCount = 0;
     let totalBytes = 0;
     let skippedCount = 0;
+    const skippedReasons = { ignoredPaths: 0, binaryFiles: 0, oversizedFiles: 0 };
 
     for (const item of allItems) {
       if (item.type === 'blob') {
-        if (shouldSkipGitHubPath(item.path, item.size, quotaInfo.totalStorageLimitBytes)) {
+        const skipReason = classifyGitHubSkipReason(item.path, item.size, quotaInfo.totalStorageLimitBytes);
+        if (skipReason) {
           skippedCount += 1;
+          skippedReasons[skipReason] += 1;
         } else {
           fileCount += 1;
           totalBytes += item.size || 0;
@@ -1068,6 +1317,7 @@ app.post('/api/github/preview-import', requireAuth, async (req: AuthenticatedReq
       fileCount,
       totalBytes,
       skippedCount,
+      skippedReasons,
       maxBytes: remainingBytes,
       exceedsLimit,
       limitReason: exceedsLimit
@@ -1210,8 +1460,10 @@ app.post('/api/rooms/import-github', requireAuth, async (req: AuthenticatedReque
     const fallbackName = (repoFullName.split('/')[1] || repoFullName).replace(/[^a-zA-Z0-9-_ ]/g, '-').slice(0, 40) || 'Imported Workspace';
     const workspaceName = rawName ? rawName.slice(0, 40) : fallbackName;
     const roomId = crypto.randomUUID();
+    const shareCode = createShareCode();
     const room = await RoomModel.create({
       roomId,
+      shareCode,
       name: workspaceName,
       createdBy: req.user!.userId,
       githubRepo: repoFullName,
@@ -1220,6 +1472,15 @@ app.post('/api/rooms/import-github', requireAuth, async (req: AuthenticatedReque
       lastEditedAt: new Date(),
       files: importedFiles
     });
+
+    await recordAuditLog(
+      req.user!,
+      'workspace_import_github',
+      'workspace',
+      room.roomId,
+      room.name,
+      `Imported ${repoFullName}@${branch} (${keptBlobs.length} files, ${formatBytesServer(totalBytes)})`
+    );
 
     res.status(201).json({
       room: formatRoomSummary(room),
@@ -1647,8 +1908,10 @@ app.post('/api/rooms/sample', requireAuth, async (req: AuthenticatedRequest, res
 
     const room = await RoomModel.create({
       roomId: crypto.randomUUID(),
+      shareCode: createShareCode(),
       name: 'Try editing with a friend',
       createdBy: req.user!.userId,
+      isSample: true,
       lastEditedAt: new Date(),
       files: SAMPLE_WORKSPACE_FILES.map((f) => ({
         id: crypto.randomUUID(),
@@ -1658,6 +1921,15 @@ app.post('/api/rooms/sample', requireAuth, async (req: AuthenticatedRequest, res
         content: f.content
       }))
     });
+
+    await recordAuditLog(
+      req.user!,
+      'workspace_sample',
+      'workspace',
+      room.roomId,
+      room.name,
+      'Created collaborative sample workspace'
+    );
 
     res.status(201).json({ room: formatRoomSummary(room) });
   } catch (error) {
@@ -1733,11 +2005,24 @@ app.post('/api/rooms', requireAuth, async (req: AuthenticatedRequest, res) => {
     const roomId = crypto.randomUUID();
     const room = await RoomModel.create({
       roomId,
+      shareCode: createShareCode(),
       name: rawName,
       createdBy: req.user!.userId,
       lastEditedAt: new Date(),
       files: sanitizedFiles
     });
+
+    const isZip = req.body?.source === 'zip';
+    await recordAuditLog(
+      req.user!,
+      isZip ? 'workspace_import_zip' : 'workspace_create',
+      'workspace',
+      room.roomId,
+      room.name,
+      isZip
+        ? `Uploaded ZIP archive (${sanitizedFiles.filter(f => f.type !== 'folder').length} files, ${formatBytesServer(totalBytes)})`
+        : `Created workspace (${sanitizedFiles.filter(f => f.type !== 'folder').length} files)`
+    );
 
     res.status(201).json({
       room: formatRoomSummary(room)
@@ -1798,6 +2083,7 @@ app.post('/api/rooms/:roomId/duplicate', requireAuth, async (req: AuthenticatedR
 
     const copyRoom = await RoomModel.create({
       roomId: crypto.randomUUID(),
+      shareCode: createShareCode(),
       name: copyName,
       createdBy: req.user!.userId,
       githubRepo: source.githubRepo,
@@ -1806,6 +2092,15 @@ app.post('/api/rooms/:roomId/duplicate', requireAuth, async (req: AuthenticatedR
       lastEditedAt: new Date(),
       files: clonedFiles
     });
+
+    await recordAuditLog(
+      req.user!,
+      'workspace_create',
+      'workspace',
+      copyRoom.roomId,
+      copyRoom.name,
+      `Duplicated from "${source.name}"`
+    );
 
     res.status(201).json({ room: formatRoomSummary(copyRoom) });
   } catch (error) {
@@ -1837,6 +2132,10 @@ app.patch('/api/rooms/:roomId', requireAuth, async (req: AuthenticatedRequest, r
       updates.isPinned = req.body.isPinned;
     }
 
+    if (typeof req.body?.isArchived === 'boolean') {
+      updates.isArchived = req.body.isArchived;
+    }
+
     if (req.body?.shareVisibility === 'signed-in' || req.body?.shareVisibility === 'invited') {
       updates.shareVisibility = req.body.shareVisibility;
     }
@@ -1864,6 +2163,7 @@ app.patch('/api/rooms/:roomId', requireAuth, async (req: AuthenticatedRequest, r
 
     res.json({
       room: formatRoomSummary(updated),
+      shareCode: updated.shareCode || updated.roomId,
       shareVisibility: updated.shareVisibility,
       shareRole: updated.shareRole,
       invitedEmails: updated.invitedEmails
@@ -1879,16 +2179,62 @@ app.post('/api/room/:roomId/regenerate-link', requireAuth, async (req: Authentic
     const roomId = Array.isArray(req.params.roomId) ? req.params.roomId[0] : req.params.roomId;
     const room = await RoomModel.findOne({ roomId, createdBy: req.user!.userId });
     if (!room) {
-      res.status(404).json({ error: 'Only the workspace owner can regenerate the invite link' });
+      res.status(404).json({ error: 'Only the workspace owner can reset the invite link' });
       return;
     }
-    const newRoomId = crypto.randomUUID();
-    room.roomId = newRoomId;
+    const newShareCode = createShareCode();
+    room.shareCode = newShareCode;
     await room.save();
-    res.json({ roomId: newRoomId });
+    await recordAuditLog(
+      req.user!,
+      'share_link_reset',
+      'workspace',
+      room.roomId,
+      room.name || 'Untitled Workspace',
+      'Rotated invite link code'
+    );
+    res.json({ shareCode: newShareCode, roomId: room.roomId });
   } catch (error) {
     console.error('Error regenerating link:', error);
-    res.status(500).json({ error: 'Failed to regenerate invite link' });
+    res.status(500).json({ error: 'Failed to reset invite link' });
+  }
+});
+
+app.get('/api/join/:code', requireAuth, async (req: AuthenticatedRequest, res) => {
+  try {
+    const settings = await getSystemSettings();
+    if (settings.maintenanceMode && !req.user!.isAdmin) {
+      res.status(503).json({ error: 'CoSync is currently in maintenance mode.', maintenanceMode: true });
+      return;
+    }
+    const rawCode = Array.isArray(req.params.code) ? req.params.code[0] : req.params.code;
+    const code = (rawCode || '').trim();
+    if (!code) {
+      res.status(404).json({ error: 'Invalid invite link' });
+      return;
+    }
+    const room = await RoomModel.findOne({ $or: [{ shareCode: code }, { roomId: code }] });
+    if (!room) {
+      res.status(404).json({ error: 'Workspace not found or invite link revoked.' });
+      return;
+    }
+    const access = getUserRoomAccess(room, req.user!);
+    if (!access.allowed) {
+      res.status(403).json({ error: 'You do not have access to this workspace. Ask the owner to invite your email.' });
+      return;
+    }
+    if (!room.shareCode) {
+      room.shareCode = createShareCode();
+      await room.save().catch(() => {});
+    }
+    res.json({
+      roomId: room.roomId,
+      shareCode: room.shareCode,
+      name: room.name || 'Untitled Workspace'
+    });
+  } catch (error) {
+    console.error('Error resolving invite code:', error);
+    res.status(500).json({ error: 'Failed to resolve invite link' });
   }
 });
 
@@ -1905,6 +2251,15 @@ app.delete('/api/rooms/:roomId', requireAuth, async (req: AuthenticatedRequest, 
       return;
     }
 
+    await recordAuditLog(
+      req.user!,
+      'workspace_delete',
+      'workspace',
+      deleted.roomId,
+      deleted.name || 'Untitled Workspace',
+      'Workspace deleted by owner'
+    );
+
     res.json({ success: true });
   } catch (error) {
     console.error('Error deleting room:', error);
@@ -1919,8 +2274,8 @@ app.get('/api/room/:roomId', requireAuth, async (req: AuthenticatedRequest, res)
       res.status(503).json({ error: 'CoSync is currently in maintenance mode.', maintenanceMode: true });
       return;
     }
-    const roomId = Array.isArray(req.params.roomId) ? req.params.roomId[0] : req.params.roomId;
-    const room = await RoomModel.findOne({ roomId }).populate('createdBy', 'name');
+    const rawId = Array.isArray(req.params.roomId) ? req.params.roomId[0] : req.params.roomId;
+    const room = await RoomModel.findOne({ $or: [{ roomId: rawId }, { shareCode: rawId }] }).populate('createdBy', 'name');
 
     if (!room) {
       res.status(404).json({ error: 'Workspace not found or you do not have access.' });
@@ -1931,6 +2286,20 @@ app.get('/api/room/:roomId', requireAuth, async (req: AuthenticatedRequest, res)
     if (!access.allowed) {
       res.status(403).json({ error: 'You do not have access to this workspace. Ask the owner to invite your email.' });
       return;
+    }
+
+    let needsSave = false;
+    if (!room.shareCode) {
+      room.shareCode = createShareCode();
+      needsSave = true;
+    }
+    if (!access.isAdminView) {
+      room.lastOpenedByName = req.user!.name;
+      room.lastOpenedAt = new Date();
+      needsSave = true;
+    }
+    if (needsSave) {
+      await room.save().catch(() => {});
     }
 
     if (access.isAdminView && req.query.adminView === '1') {
@@ -1948,6 +2317,7 @@ app.get('/api/room/:roomId', requireAuth, async (req: AuthenticatedRequest, res)
 
     res.json({
       roomId: room.roomId,
+      shareCode: room.shareCode,
       name: room.name,
       ownerName: ownerDoc?.name || 'Workspace owner',
       githubRepo: room.githubRepo,
@@ -1956,8 +2326,8 @@ app.get('/api/room/:roomId', requireAuth, async (req: AuthenticatedRequest, res)
       isOwner: access.isOwner,
       isAdminView: access.isAdminView,
       userRole: access.role,
-      shareVisibility: room.shareVisibility || 'signed-in',
-      shareRole: room.shareRole || 'editor',
+      shareVisibility: room.shareVisibility || 'invited',
+      shareRole: room.shareRole || 'viewer',
       invitedEmails: access.isOwner ? (room.invitedEmails || []) : []
     });
   } catch (error) {
@@ -2268,7 +2638,15 @@ const broadcastRoomUsers = (roomId: string) => {
   const roomClients = rooms.get(roomId);
   if (!roomClients) return;
 
-  const users = Array.from(roomClients.values());
+  const dedupedByUser = new Map<string, UserData>();
+  roomClients.forEach((userData, client) => {
+    const uid = socketUserIds.get(client) || userData.id;
+    const prev = dedupedByUser.get(uid);
+    if (!prev || userData.activeFileId || !prev.activeFileId) {
+      dedupedByUser.set(uid, userData);
+    }
+  });
+  const users = Array.from(dedupedByUser.values());
 
   roomClients.forEach((userData, client) => {
     if (client.readyState === WebSocket.OPEN) {
@@ -2629,7 +3007,7 @@ app.get('/api/admin/workspaces', requireAuth, requireAdmin, async (req: Authenti
         const fileCount = room.files.filter((f) => f.type !== 'folder').length;
         const totalBytes = getRoomTotalBytes(room.files);
         const isTestLike =
-          name.trim().length <= 2 ||
+          Boolean(room.isSample) ||
           /^untitled/i.test(name.trim()) ||
           /^test/i.test(name.trim()) ||
           fileCount === 0;
@@ -2644,10 +3022,11 @@ app.get('/api/admin/workspaces', requireAuth, requireAdmin, async (req: Authenti
           fileCount,
           totalBytes,
           isTestLike,
+          isArchived: Boolean(room.isArchived),
           githubRepo: room.githubRepo || '',
           githubBranch: room.githubBranch || '',
-          shareVisibility: room.shareVisibility || 'signed-in',
-          shareRole: room.shareRole || 'editor',
+          shareVisibility: room.shareVisibility || 'invited',
+          shareRole: room.shareRole || 'viewer',
           liveUsersCount: liveClients ? liveClients.size : 0,
           updatedAt: room.lastEditedAt || room.updatedAt,
           createdAt: room.get('createdAt')
@@ -2668,6 +3047,28 @@ app.get('/api/admin/workspaces', requireAuth, requireAdmin, async (req: Authenti
   } catch (error) {
     console.error('Admin workspaces error:', error);
     res.status(500).json({ error: 'Failed to load workspaces' });
+  }
+});
+
+app.post('/api/admin/workspaces/bulk-lock', requireAuth, requireAdmin, async (req: AuthenticatedRequest, res) => {
+  try {
+    const result = await RoomModel.updateMany(
+      { shareVisibility: 'signed-in' },
+      { $set: { shareVisibility: 'invited', shareRole: 'viewer' } }
+    );
+    const lockedCount = result.modifiedCount || 0;
+    await recordAuditLog(
+      req.user!,
+      'bulk_lock_workspaces',
+      'system',
+      'workspaces',
+      'Legacy public links',
+      `Restricted ${lockedCount} legacy signed-in workspaces to Invited · View`
+    );
+    res.json({ success: true, lockedCount });
+  } catch (error) {
+    console.error('Admin bulk lock error:', error);
+    res.status(500).json({ error: 'Failed to lock legacy workspaces' });
   }
 });
 

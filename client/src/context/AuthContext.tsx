@@ -20,6 +20,7 @@ interface AuthContextType {
   token: string | null;
   isAuthLoading: boolean;
   loginWithGoogle: (credential: string) => Promise<void>;
+  loginWithGithub: (code: string) => Promise<void>;
   markTourCompleted: () => Promise<void>;
   logout: () => void;
 }
@@ -101,6 +102,26 @@ export const AuthProvider = ({ children }: { children: ReactNode }) => {
     setUser(data.user);
   };
 
+  const loginWithGithub = async (code: string) => {
+    const referralCode = localStorage.getItem('pendingReferralCode') || '';
+    const res = await fetch(`${API_URL}/api/auth/github`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ code, referralCode })
+    });
+
+    const data = await res.json();
+    if (!res.ok) {
+      throw new Error(data.error || 'GitHub login failed');
+    }
+
+    localStorage.removeItem('pendingReferralCode');
+    localStorage.setItem('authToken', data.token);
+    localStorage.setItem('authUser', JSON.stringify(data.user));
+    setToken(data.token);
+    setUser(data.user);
+  };
+
   const markTourCompleted = async () => {
     localStorage.setItem('cosync_dashboard_tour_done', 'true');
     setUser(prev => {
@@ -127,7 +148,7 @@ export const AuthProvider = ({ children }: { children: ReactNode }) => {
   };
 
   return (
-    <AuthContext.Provider value={{ user, token, isAuthLoading, loginWithGoogle, markTourCompleted, logout }}>
+    <AuthContext.Provider value={{ user, token, isAuthLoading, loginWithGoogle, loginWithGithub, markTourCompleted, logout }}>
       {children}
     </AuthContext.Provider>
   );

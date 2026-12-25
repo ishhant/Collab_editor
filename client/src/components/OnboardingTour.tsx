@@ -100,9 +100,9 @@ export const OnboardingTour = ({ open, steps, onFinish, onSkip }: OnboardingTour
       left = Math.max(16, targetRect.left + targetRect.width - cardWidth);
     }
 
-    if (targetRect.width < 120 && targetRect.left + targetRect.width + cardWidth + 24 < vw && targetRect.left < 100) {
-      left = targetRect.left + targetRect.width + 14;
-      top = Math.max(16, Math.min(targetRect.top, vh - cardEstimatedHeight - 16));
+    if ((targetRect.width < 120 || targetRect.height > vh * 0.55) && targetRect.left + targetRect.width + cardWidth + 24 < vw && targetRect.left < 120) {
+      left = targetRect.left + targetRect.width + 16;
+      top = Math.max(72, Math.min(targetRect.top + 24, vh - cardEstimatedHeight - 16));
     }
 
     left = Math.max(16, Math.min(left, vw - cardWidth - 16));
@@ -128,7 +128,7 @@ export const OnboardingTour = ({ open, steps, onFinish, onSkip }: OnboardingTour
             height: `${targetRect.height + 8}px`,
             borderRadius: '8px',
             border: '2px solid var(--accent)',
-            boxShadow: '0 0 0 9999px rgba(0, 0, 0, 0.58)',
+            boxShadow: '0 0 0 9999px var(--backdrop)',
             pointerEvents: 'none',
             transition: 'all 0.2s ease'
           }}
@@ -138,7 +138,7 @@ export const OnboardingTour = ({ open, steps, onFinish, onSkip }: OnboardingTour
           style={{
             position: 'fixed',
             inset: 0,
-            backgroundColor: 'rgba(0, 0, 0, 0.6)',
+            backgroundColor: 'var(--backdrop)',
             pointerEvents: 'none'
           }}
         />
@@ -156,7 +156,7 @@ export const OnboardingTour = ({ open, steps, onFinish, onSkip }: OnboardingTour
         }}
       >
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-          <span style={{ fontSize: '11px', fontWeight: 600, color: 'var(--accent)', letterSpacing: '0.5px', textTransform: 'uppercase' }}>
+          <span style={{ fontSize: '12px', fontWeight: 500, color: 'var(--text-muted)' }}>
             Step {stepIndex + 1} of {steps.length}
           </span>
           <button
@@ -172,7 +172,7 @@ export const OnboardingTour = ({ open, steps, onFinish, onSkip }: OnboardingTour
           <h3 style={{ margin: 0, fontSize: '15px', fontWeight: 600, color: 'var(--text)' }}>
             {step.title}
           </h3>
-          <p style={{ margin: 0, fontSize: '13px', color: 'var(--muted)', lineHeight: 1.55 }}>
+          <p style={{ margin: 0, fontSize: '13px', color: 'var(--text-secondary)', lineHeight: 1.55 }}>
             {step.description}
           </p>
         </div>
@@ -186,7 +186,7 @@ export const OnboardingTour = ({ open, steps, onFinish, onSkip }: OnboardingTour
                   width: idx === stepIndex ? '16px' : '6px',
                   height: '6px',
                   borderRadius: '999px',
-                  backgroundColor: idx === stepIndex ? 'var(--accent)' : 'var(--border)',
+                  backgroundColor: idx === stepIndex ? 'var(--primary)' : 'var(--border-strong)',
                   transition: 'width 0.2s ease'
                 }}
               />

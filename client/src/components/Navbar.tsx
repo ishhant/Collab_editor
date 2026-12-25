@@ -1,14 +1,50 @@
 import { useState, useEffect, useRef } from 'react';
+import type { RefObject } from 'react';
 import { useNavigate } from 'react-router-dom';
 import type { ActiveUser } from '../pages/Room';
 import type { AuthUser } from '../context/AuthContext';
 import type { ConnectionQuality } from '../hooks/useVoiceChat';
 import { Avatar } from './Avatar';
+import { CustomSelect } from './CustomSelect';
+import { ThemeModeToggle } from './ThemeModeToggle';
 import { useToast } from './Toast';
+import { formatCompactTime } from '../utils/format';
+import {
+  BrandMark,
+  PlusIcon,
+  SearchIcon,
+  MicIcon,
+  MoreHorizontalIcon,
+  ChevronDownIcon,
+  CloseIcon,
+  CopyIcon,
+  CheckIcon,
+  CommandIcon,
+  DownloadIcon,
+  KeyboardIcon,
+  CompassIcon,
+  FolderIcon,
+  SettingsIcon,
+  ShieldIcon,
+  ArrowRightIcon,
+  GitBranchIcon,
+  LayersIcon,
+  LogOutIcon
+} from './Icons';
+
+export interface SwitcherWorkspaceItem {
+  roomId: string;
+  name: string;
+  shareCode?: string;
+  languageColor?: string;
+  updatedAt?: string;
+}
 
 interface NavbarProps {
   roomTitle?: string;
   pageLabel?: string;
+  shareCode?: string;
+  selfId?: string;
   activeUsers?: ActiveUser[];
   speakingUserIds?: Record<string, boolean>;
   showRoomControls?: boolean;
@@ -20,6 +56,21 @@ interface NavbarProps {
   shareRole?: 'editor' | 'viewer' | null;
   invitedEmails?: string[];
   onlineLabel?: string;
+  currentRoomId?: string;
+  switcherWorkspaces?: SwitcherWorkspaceItem[];
+  onSelectWorkspace?: (ws: SwitcherWorkspaceItem) => void;
+  onCreateWorkspace?: () => void;
+  onLogoClick?: () => void;
+  containerMaxWidth?: string;
+  planLabel?: string;
+  storageSummary?: string;
+  storageWarningPercent?: number | null;
+  centerSearch?: {
+    value: string;
+    onChange: (value: string) => void;
+    inputRef?: RefObject<HTMLInputElement | null>;
+    placeholder?: string;
+  };
   onUpdateSharing?: (updates: {
     shareVisibility?: 'signed-in' | 'invited';
     shareRole?: 'editor' | 'viewer';
@@ -48,39 +99,15 @@ interface NavbarProps {
   onOpenCommandPalette?: () => void;
   onOpenTour?: () => void;
   onOpenPlans?: () => void;
+  onOpenSettings?: () => void;
   onLogout?: () => void;
 }
-
-const GithubMark = () => (
-  <svg width="14" height="14" viewBox="0 0 16 16" fill="currentColor">
-    <path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8Z" />
-  </svg>
-);
-
-const MicIcon = ({ muted }: { muted: boolean }) => (
-  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
-    {muted ? (
-      <>
-        <line x1="1" y1="1" x2="23" y2="23" />
-        <path d="M9 9v3a3 3 0 0 0 5.12 2.12M15 9.34V4a3 3 0 0 0-5.94-.6" />
-        <path d="M17 16.95A7 7 0 0 1 5 12v-2m14 0v2a7 7 0 0 1-.11 1.23" />
-        <line x1="12" y1="19" x2="12" y2="23" />
-        <line x1="8" y1="23" x2="16" y2="23" />
-      </>
-    ) : (
-      <>
-        <path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z" />
-        <path d="M19 10v2a7 7 0 0 1-14 0v-2" />
-        <line x1="12" y1="19" x2="12" y2="23" />
-        <line x1="8" y1="23" x2="16" y2="23" />
-      </>
-    )}
-  </svg>
-);
 
 export const Navbar = ({
   roomTitle,
   pageLabel,
+  shareCode,
+  selfId = '',
   activeUsers = [],
   speakingUserIds = {},
   showRoomControls = false,
@@ -92,6 +119,16 @@ export const Navbar = ({
   shareRole = null,
   invitedEmails = [],
   onlineLabel = '',
+  currentRoomId = '',
+  switcherWorkspaces = [],
+  onSelectWorkspace,
+  onCreateWorkspace,
+  onLogoClick,
+  containerMaxWidth,
+  planLabel = '',
+  storageSummary = '',
+  storageWarningPercent = null,
+  centerSearch,
   onUpdateSharing,
   onRegenerateLink,
   voiceJoined = false,
@@ -116,15 +153,18 @@ export const Navbar = ({
   onOpenCommandPalette,
   onOpenTour,
   onOpenPlans,
+  onOpenSettings,
   onLogout
 }: NavbarProps) => {
-  const [openMenu, setOpenMenu] = useState<'share' | 'more' | 'profile' | null>(null);
+  const [openMenu, setOpenMenu] = useState<'share' | 'more' | 'profile' | 'switcher' | null>(null);
   const [copied, setCopied] = useState(false);
   const [inviteEmailInput, setInviteEmailInput] = useState('');
   const [inviteError, setInviteError] = useState('');
   const navigate = useNavigate();
   const { showToast } = useToast();
   const navRef = useRef<HTMLDivElement | null>(null);
+  const internalSearchRef = useRef<HTMLInputElement | null>(null);
+  const resolvedSearchRef = centerSearch?.inputRef || internalSearchRef;
 
   useEffect(() => {
     const onDocClick = (e: MouseEvent) => {
@@ -133,7 +173,17 @@ export const Navbar = ({
       }
     };
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setOpenMenu(null);
+      if (e.key === 'Escape') {
+        setOpenMenu(null);
+        if (document.activeElement === resolvedSearchRef.current) {
+          resolvedSearchRef.current?.blur();
+        }
+      }
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k' && centerSearch && !showRoomControls) {
+        e.preventDefault();
+        resolvedSearchRef.current?.focus();
+        resolvedSearchRef.current?.select();
+      }
     };
     document.addEventListener('mousedown', onDocClick);
     window.addEventListener('keydown', onKeyDown);
@@ -141,10 +191,12 @@ export const Navbar = ({
       document.removeEventListener('mousedown', onDocClick);
       window.removeEventListener('keydown', onKeyDown);
     };
-  }, []);
+  }, [centerSearch, showRoomControls, resolvedSearchRef]);
+
+  const inviteUrl = shareCode ? `${window.location.origin}/join/${shareCode}` : window.location.href;
 
   const handleCopyInvite = () => {
-    navigator.clipboard.writeText(window.location.href);
+    navigator.clipboard.writeText(inviteUrl);
     setCopied(true);
     showToast('Invite link copied');
     setTimeout(() => setCopied(false), 2000);
@@ -183,12 +235,12 @@ export const Navbar = ({
   const getQualityMeta = () => {
     switch (connectionQuality) {
       case 'poor':
-        return { color: 'var(--danger)', label: 'Audio connection: Poor — check your network' };
+        return { color: 'var(--danger-dot)', label: 'Audio connection: Poor — check your network' };
       case 'fair':
-        return { color: 'var(--warning)', label: 'Audio connection: Fair' };
+        return { color: 'var(--warning-dot)', label: 'Audio connection: Fair' };
       case 'good':
       default:
-        return { color: 'var(--success)', label: 'Audio connection: Good' };
+        return { color: 'var(--success-dot)', label: 'Audio connection: Good' };
     }
   };
 
@@ -198,12 +250,10 @@ export const Navbar = ({
     <header
       ref={navRef}
       style={{
-        height: '52px',
-        minHeight: '52px',
+        height: '56px',
+        minHeight: '56px',
         display: 'flex',
         alignItems: 'center',
-        justifyContent: 'space-between',
-        padding: '0 20px',
         backgroundColor: 'var(--surface)',
         borderBottom: '1px solid var(--border)',
         color: 'var(--text)',
@@ -211,167 +261,314 @@ export const Navbar = ({
         zIndex: 50
       }}
     >
-      <div style={{ display: 'flex', alignItems: 'center', gap: '12px', minWidth: 0 }}>
-        <button
-          onClick={() => navigate('/')}
-          className="cs-btn-ghost"
-          style={{
-            padding: '4px 8px 4px 4px',
-            fontSize: '15px',
-            fontWeight: 600,
-            color: 'var(--text)',
-            letterSpacing: '-0.2px',
-            flexShrink: 0
-          }}
-        >
-          <svg width="22" height="22" viewBox="0 0 32 32">
-            <rect width="32" height="32" rx="8" fill="#6366F1" />
-            <path d="M21.5 11.2A6.8 6.8 0 0 0 16.3 9C12.3 9 9.5 11.9 9.5 16s2.8 7 6.8 7c2.1 0 3.9-.8 5.2-2.2" fill="none" stroke="#FFFFFF" strokeWidth="3.2" strokeLinecap="round" />
-          </svg>
-          <span>CoSync</span>
-        </button>
-
-        {pageLabel && !showRoomControls && (
+      <div style={{
+        width: '100%',
+        maxWidth: containerMaxWidth || 'none',
+        margin: containerMaxWidth ? '0 auto' : undefined,
+        padding: containerMaxWidth ? '0 24px' : '0 16px',
+        display: 'flex',
+        alignItems: 'center',
+        justifyContent: 'space-between',
+        gap: '12px'
+      }}>
+      <div style={{ display: 'flex', alignItems: 'center', gap: '8px', minWidth: 0 }}>
+        {showRoomControls ? (
           <>
-            <span style={{ color: 'var(--border-hover)', fontSize: '14px' }}>/</span>
-            <span style={{ color: 'var(--text)', fontSize: '13.5px', fontWeight: 500 }}>
-              {pageLabel}
-            </span>
-          </>
-        )}
-
-        {showRoomControls && (
-          <>
-            <span style={{ color: 'var(--border-hover)', fontSize: '14px' }}>/</span>
             <button
+              type="button"
               onClick={() => navigate('/')}
-              className="cs-btn-ghost cs-hide-mobile"
-              style={{ padding: '4px 8px', fontSize: '13px', flexShrink: 0 }}
-            >
-              Workspaces
-            </button>
-            <span className="cs-hide-mobile" style={{ color: 'var(--border-hover)', fontSize: '14px' }}>/</span>
-            <span
-              title={roomTitle || 'Workspace'}
+              title="Back to workspaces"
+              aria-label="Back to workspaces"
+              className="cs-btn-ghost"
               style={{
-                color: 'var(--text)',
-                fontSize: '13.5px',
-                fontWeight: 500,
-                whiteSpace: 'nowrap',
-                overflow: 'hidden',
-                textOverflow: 'ellipsis'
+                padding: '2px',
+                borderRadius: '6px',
+                flexShrink: 0
               }}
             >
-              {roomTitle || 'Workspace'}
-            </span>
+              <BrandMark size={28} />
+            </button>
+
+            <div style={{ position: 'relative', minWidth: 0 }}>
+              <button
+                type="button"
+                aria-expanded={openMenu === 'switcher'}
+                aria-haspopup="menu"
+                onClick={() => setOpenMenu((prev) => (prev === 'switcher' ? null : 'switcher'))}
+                className="cs-btn-ghost"
+                style={{
+                  height: '36px',
+                  padding: '0 8px',
+                  gap: '6px',
+                  color: 'var(--text)',
+                  fontSize: '14px',
+                  fontWeight: 600,
+                  maxWidth: '280px'
+                }}
+              >
+                <span style={{ whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                  {roomTitle || 'Workspace'}
+                </span>
+                <ChevronDownIcon size={14} color="var(--text-secondary)" />
+              </button>
+
+              {openMenu === 'switcher' && (
+                <div
+                  role="menu"
+                  className="cs-popover"
+                  style={{
+                    position: 'absolute',
+                    top: '38px',
+                    left: 0,
+                    width: '280px',
+                    padding: '6px',
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: '2px',
+                    zIndex: 250
+                  }}
+                >
+                  <div style={{ padding: '4px 8px 6px', fontSize: '11px', fontWeight: 600, letterSpacing: '0.04em', color: 'var(--text-secondary)' }}>
+                    RECENT WORKSPACES
+                  </div>
+                  {switcherWorkspaces.length === 0 ? (
+                    <div style={{ padding: '8px', fontSize: '12.5px', color: 'var(--text-secondary)' }}>
+                      No other workspaces yet
+                    </div>
+                  ) : (
+                    <div style={{ maxHeight: '240px', overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: '2px' }}>
+                      {switcherWorkspaces.slice(0, 8).map((item) => {
+                        const isCurrent = item.roomId === currentRoomId;
+                        return (
+                          <button
+                            key={item.roomId}
+                            type="button"
+                            role="menuitem"
+                            onClick={() => {
+                              setOpenMenu(null);
+                              if (isCurrent) return;
+                              if (onSelectWorkspace) {
+                                onSelectWorkspace(item);
+                              } else {
+                                navigate(`/workspace/${item.roomId}`, { state: { roomName: item.name, shareCode: item.shareCode } });
+                              }
+                            }}
+                            className="cs-nav-item"
+                            style={{
+                              width: '100%',
+                              padding: '7px 8px',
+                              fontSize: '13px',
+                              textAlign: 'left',
+                              display: 'flex',
+                              alignItems: 'center',
+                              justifyContent: 'space-between',
+                              gap: '8px',
+                              backgroundColor: isCurrent ? 'var(--surface-hover)' : 'transparent',
+                              color: isCurrent ? 'var(--text)' : 'var(--text-secondary)',
+                              fontWeight: isCurrent ? 500 : 400
+                            }}
+                          >
+                            <span style={{ display: 'inline-flex', alignItems: 'center', gap: '8px', minWidth: 0, flex: 1 }}>
+                              <span
+                                style={{
+                                  width: '7px',
+                                  height: '7px',
+                                  borderRadius: '50%',
+                                  backgroundColor: item.languageColor || '#71717A',
+                                  flexShrink: 0
+                                }}
+                              />
+                              <span style={{ color: 'var(--text)', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                                {item.name}
+                              </span>
+                            </span>
+                            <span style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', flexShrink: 0 }}>
+                              {item.updatedAt && (
+                                <span style={{ fontSize: '11.5px', color: 'var(--text-secondary)' }}>
+                                  {formatCompactTime(item.updatedAt)}
+                                </span>
+                              )}
+                              {isCurrent && <CheckIcon size={13} color="var(--text)" />}
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+                  <div style={{ height: '1px', backgroundColor: 'var(--border)', margin: '4px 0' }} />
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      setOpenMenu(null);
+                      navigate('/');
+                    }}
+                    className="cs-nav-item"
+                    style={{ width: '100%', padding: '7px 8px', fontSize: '13px', textAlign: 'left', display: 'flex', alignItems: 'center', gap: '8px', color: 'var(--text)' }}
+                  >
+                    <FolderIcon size={14} color="var(--text-secondary)" />
+                    <span>All workspaces</span>
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      setOpenMenu(null);
+                      if (onCreateWorkspace) {
+                        onCreateWorkspace();
+                      } else {
+                        navigate('/?action=new');
+                      }
+                    }}
+                    className="cs-nav-item"
+                    style={{ width: '100%', padding: '7px 8px', fontSize: '13px', textAlign: 'left', display: 'flex', alignItems: 'center', gap: '8px', color: 'var(--text)' }}
+                  >
+                    <PlusIcon size={14} color="var(--text-secondary)" />
+                    <span>New workspace</span>
+                  </button>
+                </div>
+              )}
+            </div>
+
             {isAdminView ? (
-              <span style={{
-                fontSize: '11px',
-                fontWeight: 600,
-                color: '#C7D2FE',
-                backgroundColor: 'var(--accent-soft)',
-                border: '1px solid rgba(99, 102, 241, 0.38)',
-                padding: '2px 8px',
-                borderRadius: '999px',
-                flexShrink: 0
-              }}>
+              <span className="cs-pill" style={{ flexShrink: 0 }}>
+                <span style={{ width: '6px', height: '6px', borderRadius: '50%', backgroundColor: 'var(--accent)' }} />
                 Admin view (read-only)
               </span>
             ) : userRole === 'viewer' ? (
-              <span style={{
-                fontSize: '11px',
-                fontWeight: 600,
-                color: 'var(--warning)',
-                backgroundColor: 'var(--warning-soft)',
-                border: '1px solid rgba(251, 191, 36, 0.35)',
-                padding: '2px 8px',
-                borderRadius: '999px',
-                flexShrink: 0
-              }}>
+              <span className="cs-pill" style={{ flexShrink: 0 }}>
+                <span style={{ width: '6px', height: '6px', borderRadius: '50%', backgroundColor: 'var(--warning-dot)' }} />
                 View-only
               </span>
             ) : null}
           </>
+        ) : (
+          <>
+            <button
+              type="button"
+              onClick={() => {
+                if (onLogoClick) {
+                  onLogoClick();
+                } else {
+                  navigate('/');
+                }
+              }}
+              className="cs-btn-ghost"
+              style={{
+                padding: '2px 8px 2px 2px',
+                gap: '9px',
+                fontSize: '15px',
+                fontWeight: 600,
+                color: 'var(--text)',
+                letterSpacing: '-0.2px',
+                flexShrink: 0
+              }}
+            >
+              <BrandMark size={28} />
+              <span>CoSync</span>
+            </button>
+
+            {pageLabel === 'Admin Console' && (
+              <>
+                <span style={{ color: 'var(--border-strong)', fontSize: '14px' }}>/</span>
+                <span style={{ color: 'var(--text)', fontSize: '13.5px', fontWeight: 500 }}>
+                  {pageLabel}
+                </span>
+              </>
+            )}
+          </>
         )}
       </div>
 
-      {showRoomControls && (
+      {!showRoomControls && centerSearch && (
         <div
           className="cs-hide-mobile"
           style={{
-            display: 'flex',
-            alignItems: 'center',
-            gap: '8px',
-            padding: '4px 10px',
-            borderRadius: '999px',
-            backgroundColor: 'var(--bg)',
-            border: '1px solid var(--border)',
-            fontSize: '12px',
-            color: 'var(--muted)'
+            position: 'relative',
+            flex: '0 1 320px',
+            width: '320px',
+            maxWidth: '100%'
           }}
         >
-          <span style={{
-            width: '7px',
-            height: '7px',
-            borderRadius: '50%',
-            backgroundColor: activeUsers.length > 0 ? 'var(--success)' : 'var(--warning)'
-          }} />
-          <span>{onlineLabel || `${activeUsers.length} online`}</span>
+          <SearchIcon
+            size={14}
+            color="var(--text-secondary)"
+            style={{ position: 'absolute', left: '10px', top: '50%', transform: 'translateY(-50%)', pointerEvents: 'none' }}
+          />
+          <input
+            ref={resolvedSearchRef}
+            type="text"
+            placeholder={centerSearch.placeholder || 'Search workspaces...'}
+            value={centerSearch.value}
+            onChange={(e) => centerSearch.onChange(e.target.value)}
+            className="cs-input"
+            style={{
+              width: '100%',
+              height: '36px',
+              padding: centerSearch.value ? '0 28px 0 30px' : '0 56px 0 30px',
+              fontSize: '13px',
+              backgroundColor: 'var(--bg)'
+            }}
+          />
+          {centerSearch.value ? (
+            <button
+              type="button"
+              onClick={() => centerSearch.onChange('')}
+              aria-label="Clear search"
+              className="cs-btn-ghost"
+              style={{
+                position: 'absolute',
+                right: '4px',
+                top: '50%',
+                transform: 'translateY(-50%)',
+                width: '24px',
+                height: '24px',
+                padding: 0
+              }}
+            >
+              <CloseIcon size={12} />
+            </button>
+          ) : (
+            <kbd
+              style={{
+                position: 'absolute',
+                right: '8px',
+                top: '50%',
+                transform: 'translateY(-50%)',
+                fontSize: '11px',
+                fontFamily: 'inherit',
+                color: 'var(--text-secondary)',
+                backgroundColor: 'var(--surface)',
+                border: '1px solid var(--border)',
+                borderRadius: '4px',
+                padding: '1px 5px',
+                pointerEvents: 'none'
+              }}
+            >
+              Ctrl K
+            </kbd>
+          )}
         </div>
       )}
 
       <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexShrink: 0 }}>
-        {showRoomControls && activeUsers.length > 0 && (
-          <div aria-label={onlineLabel || `${activeUsers.length} online`} style={{ display: 'flex', alignItems: 'center', marginRight: '4px' }}>
-            {activeUsers.slice(0, 4).map((activeUser, index) => {
-              const speaking = Boolean(speakingUserIds[activeUser.id]);
-              const locationText = activeUser.activeFile
-                ? `${activeUser.activeFile}${activeUser.activeLine ? `:${activeUser.activeLine}` : ''}`
-                : '';
-              const tooltip = speaking
-                ? `${activeUser.name} — speaking${locationText ? ` in ${locationText}` : ''} (click to jump)`
-                : `${activeUser.name}${locationText ? ` — ${locationText}` : ' — online'} (click to jump)`;
-
-              return (
-                <button
-                  key={activeUser.id}
-                  onClick={() => onJumpToUser?.(activeUser)}
-                  title={tooltip}
-                  style={{
-                    marginLeft: index > 0 ? '-6px' : '0',
-                    zIndex: speaking ? 20 : activeUsers.length - index,
-                    padding: 0,
-                    border: 'none',
-                    background: 'transparent',
-                    cursor: activeUser.activeFileId ? 'pointer' : 'default',
-                    borderRadius: '50%'
-                  }}
-                >
-                  <Avatar
-                    name={activeUser.name}
-                    picture={activeUser.picture}
-                    size={28}
-                    ringColor={activeUser.color}
-                    showStatusDot={true}
-                    isSpeaking={speaking}
-                    title={tooltip}
-                  />
-                </button>
-              );
-            })}
-            {activeUsers.length > 4 && (
-              <span style={{
-                marginLeft: '6px',
-                fontSize: '12px',
-                color: 'var(--muted)',
-                fontWeight: 500
-              }}>
-                +{activeUsers.length - 4}
-              </span>
-            )}
-          </div>
+        {typeof storageWarningPercent === 'number' && storageWarningPercent > 70 && (
+          <button
+            type="button"
+            onClick={() => onOpenPlans?.()}
+            className="cs-pill"
+            style={{
+              cursor: onOpenPlans ? 'pointer' : 'default',
+              borderColor: 'var(--warning-border)',
+              backgroundColor: 'var(--warning-bg)',
+              color: 'var(--warning-text)',
+              fontSize: '12px',
+              fontWeight: 500
+            }}
+          >
+            Storage {Math.round(storageWarningPercent)}% full
+          </button>
         )}
-
         {showRoomControls && onJoinVoice && (
           <div data-tour="tour-voice" style={{ display: 'inline-flex', alignItems: 'center' }}>
             {!voiceJoined ? (
@@ -379,27 +576,27 @@ export const Navbar = ({
                 onClick={onJoinVoice}
                 title="Join voice chat (starts muted)"
                 className="cs-btn-secondary"
-                style={{ height: '32px', padding: '0 11px', fontSize: '12.5px' }}
+                style={{ height: '36px', padding: '0 12px', fontSize: '13px' }}
               >
-                <MicIcon muted={true} />
-                <span className="cs-hide-mobile">Voice</span>
+                <MicIcon size={15} muted={false} />
+                <span className="cs-hide-mobile">Join voice</span>
               </button>
             ) : (
               <div style={{
                 display: 'inline-flex',
                 alignItems: 'center',
-                backgroundColor: 'var(--raised)',
+                backgroundColor: 'var(--surface-muted)',
                 border: '1px solid var(--border)',
                 borderRadius: '6px',
-                height: '32px',
+                height: '36px',
                 padding: '0 4px',
                 gap: '4px'
               }}>
                 <span
                   title={qualityMeta.label}
                   style={{
-                    width: '8px',
-                    height: '8px',
+                    width: '7px',
+                    height: '7px',
                     borderRadius: '50%',
                     backgroundColor: qualityMeta.color,
                     marginLeft: '6px',
@@ -422,11 +619,11 @@ export const Navbar = ({
                     gap: '5px',
                     fontSize: '12px',
                     fontWeight: 500,
-                    backgroundColor: !isMuted ? 'var(--success-soft)' : 'transparent',
-                    color: !isMuted ? 'var(--success)' : 'var(--muted)'
+                    backgroundColor: !isMuted ? 'var(--success-bg)' : 'transparent',
+                    color: !isMuted ? 'var(--success-text)' : 'var(--text-secondary)'
                   }}
                 >
-                  <MicIcon muted={isMuted} />
+                  <MicIcon size={14} muted={isMuted} />
                   <span>{pttActive ? 'PTT' : (isMuted ? 'Muted' : 'Live')}</span>
                 </button>
 
@@ -440,10 +637,10 @@ export const Navbar = ({
                       borderRadius: '4px',
                       border: 'none',
                       cursor: 'pointer',
-                      fontSize: '11.5px',
+                      fontSize: '12px',
                       fontWeight: 500,
                       backgroundColor: followSpeaker ? 'var(--accent-soft)' : 'transparent',
-                      color: followSpeaker ? 'var(--text)' : 'var(--muted)'
+                      color: followSpeaker ? 'var(--accent)' : 'var(--text-secondary)'
                     }}
                   >
                     Follow
@@ -455,12 +652,62 @@ export const Navbar = ({
                     onClick={onLeaveVoice}
                     title="Leave voice chat"
                     className="cs-btn-ghost cs-btn-danger"
-                    style={{ width: '24px', height: '24px', padding: 0, fontSize: '14px' }}
+                    style={{ width: '24px', height: '24px', padding: 0 }}
                   >
-                    ×
+                    <CloseIcon size={14} />
                   </button>
                 )}
               </div>
+            )}
+          </div>
+        )}
+
+        {showRoomControls && activeUsers.length > 0 && (
+          <div aria-label={onlineLabel || `${activeUsers.length} online`} style={{ display: 'flex', alignItems: 'center', marginRight: '2px' }}>
+            {activeUsers.slice(0, 4).map((activeUser, index) => {
+              const speaking = Boolean(speakingUserIds[activeUser.id]);
+              const isSelf = Boolean(selfId && activeUser.id === selfId);
+              const locationText = activeUser.activeFile
+                ? `${activeUser.activeFile}${activeUser.activeLine ? `:${activeUser.activeLine}` : ''}`
+                : '';
+              const tooltip = `${activeUser.name}${isSelf ? ' (you)' : ''}${speaking ? ' — speaking' : ''}${locationText ? ` · ${locationText}` : ''}${!isSelf && activeUser.activeFileId ? ' (click to jump)' : ''}`;
+
+              return (
+                <button
+                  key={activeUser.id}
+                  onClick={() => !isSelf && onJumpToUser?.(activeUser)}
+                  title={tooltip}
+                  style={{
+                    marginLeft: index > 0 ? '-6px' : '0',
+                    zIndex: speaking ? 20 : activeUsers.length - index,
+                    padding: 0,
+                    border: 'none',
+                    background: 'transparent',
+                    cursor: !isSelf && activeUser.activeFileId ? 'pointer' : 'default',
+                    borderRadius: '50%'
+                  }}
+                >
+                  <Avatar
+                    name={activeUser.name}
+                    picture={activeUser.picture}
+                    size={28}
+                    ringColor={activeUser.color}
+                    showStatusDot={true}
+                    isSpeaking={speaking}
+                    title={tooltip}
+                  />
+                </button>
+              );
+            })}
+            {activeUsers.length > 4 && (
+              <span style={{
+                marginLeft: '6px',
+                fontSize: '12px',
+                color: 'var(--text-secondary)',
+                fontWeight: 500
+              }}>
+                +{activeUsers.length - 4}
+              </span>
             )}
           </div>
         )}
@@ -470,7 +717,7 @@ export const Navbar = ({
             <button
               onClick={() => setOpenMenu(prev => (prev === 'share' ? null : 'share'))}
               className="cs-btn-primary"
-              style={{ height: '32px', padding: '0 14px', fontSize: '12.5px' }}
+              style={{ height: '36px', padding: '0 14px', fontSize: '13px' }}
             >
               Share
             </button>
@@ -482,7 +729,7 @@ export const Navbar = ({
                   position: 'absolute',
                   top: '40px',
                   right: 0,
-                  width: '350px',
+                  width: '360px',
                   padding: '16px',
                   display: 'flex',
                   flexDirection: 'column',
@@ -495,7 +742,7 @@ export const Navbar = ({
                     <div style={{ fontSize: '14px', fontWeight: 600, color: 'var(--text)' }}>
                       Share workspace
                     </div>
-                    <div style={{ fontSize: '12px', color: 'var(--muted)', marginTop: '2px' }}>
+                    <div style={{ fontSize: '12px', color: 'var(--text-muted)', marginTop: '2px' }}>
                       Manage link access and active collaborators.
                     </div>
                   </div>
@@ -504,13 +751,12 @@ export const Navbar = ({
                       disabled={!permissionsLoaded || isUpdatingSharing}
                       onClick={async () => {
                         await onRegenerateLink();
-                        setOpenMenu(null);
                       }}
-                      title="Invalidate old links and generate a new invite URL"
+                      title="Revoke old invite links and issue a new short link"
                       className="cs-btn-ghost"
-                      style={{ height: '26px', padding: '0 8px', fontSize: '11.5px', color: 'var(--accent)' }}
+                      style={{ height: '26px', padding: '0 8px', fontSize: '12px', color: 'var(--accent)' }}
                     >
-                      Regenerate
+                      Reset link
                     </button>
                   )}
                 </div>
@@ -518,7 +764,7 @@ export const Navbar = ({
                 <div style={{ display: 'flex', gap: '6px' }}>
                   <input
                     readOnly
-                    value={window.location.href}
+                    value={inviteUrl}
                     className="cs-input"
                     style={{ flex: 1, height: '34px', padding: '0 10px', fontSize: '12px', fontFamily: 'monospace' }}
                     onClick={(e) => (e.target as HTMLInputElement).select()}
@@ -526,59 +772,62 @@ export const Navbar = ({
                   <button
                     onClick={handleCopyInvite}
                     className="cs-btn-primary"
-                    style={{ height: '34px', minWidth: '88px', padding: '0 12px', fontSize: '12px' }}
+                    style={{ height: '34px', minWidth: '94px', padding: '0 12px', fontSize: '12px' }}
                   >
-                    {copied ? 'Copied' : 'Copy link'}
+                    {copied ? <CheckIcon size={14} /> : <CopyIcon size={14} />}
+                    <span>{copied ? 'Copied' : 'Copy link'}</span>
                   </button>
                 </div>
 
                 {!permissionsLoaded || !shareVisibility || !shareRole ? (
-                  <div style={{ paddingTop: '10px', borderTop: '1px solid var(--border)', display: 'flex', alignItems: 'center', gap: '8px', fontSize: '12.5px', color: 'var(--muted)' }}>
+                  <div style={{ paddingTop: '10px', borderTop: '1px solid var(--border)', display: 'flex', alignItems: 'center', gap: '8px', fontSize: '12.5px', color: 'var(--text-muted)' }}>
                     <span className="cs-spinner" />
-                    <span>Loading permissions…</span>
+                    <span>Loading permissions...</span>
                   </div>
                 ) : (
                   <div style={{ display: 'flex', flexDirection: 'column', gap: '10px', paddingTop: '10px', borderTop: '1px solid var(--border)' }}>
                     <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '10px' }}>
-                      <span style={{ fontSize: '12.5px', color: 'var(--muted)' }}>Link access</span>
-                      <select
-                        aria-label="Link access"
+                      <span style={{ fontSize: '12.5px', color: 'var(--text-secondary)' }}>Link access</span>
+                      <CustomSelect
+                        ariaLabel="Link access"
                         disabled={!isOwner || !permissionsLoaded || isUpdatingSharing}
                         value={shareVisibility}
-                        onChange={(e) => onUpdateSharing?.({ shareVisibility: e.target.value as 'signed-in' | 'invited' })}
-                        className="cs-select"
-                        style={{ height: '32px', fontSize: '12px', backgroundColor: 'var(--raised)' }}
-                      >
-                        <option value="signed-in">Anyone with the link</option>
-                        <option value="invited">Invited only</option>
-                      </select>
+                        onChange={(val) => onUpdateSharing?.({ shareVisibility: val as 'signed-in' | 'invited' })}
+                        menuAlign="right"
+                        style={{ height: '32px', fontSize: '12.5px', width: '176px' }}
+                        options={[
+                          { value: 'invited', label: 'Invited only' },
+                          { value: 'signed-in', label: 'Anyone with the link' }
+                        ]}
+                      />
                     </div>
 
                     <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '10px' }}>
-                      <span style={{ fontSize: '12.5px', color: 'var(--muted)' }}>Permission</span>
-                      <select
-                        aria-label="Permission"
+                      <span style={{ fontSize: '12.5px', color: 'var(--text-secondary)' }}>Permission</span>
+                      <CustomSelect
+                        ariaLabel="Permission"
                         disabled={!isOwner || !permissionsLoaded || isUpdatingSharing}
                         value={shareRole}
-                        onChange={(e) => onUpdateSharing?.({ shareRole: e.target.value as 'editor' | 'viewer' })}
-                        className="cs-select"
-                        style={{ height: '32px', fontSize: '12px', backgroundColor: 'var(--raised)' }}
-                      >
-                        <option value="editor">Can edit</option>
-                        <option value="viewer">Can view</option>
-                      </select>
+                        onChange={(val) => onUpdateSharing?.({ shareRole: val as 'editor' | 'viewer' })}
+                        menuAlign="right"
+                        style={{ height: '32px', fontSize: '12.5px', width: '176px' }}
+                        options={[
+                          { value: 'viewer', label: 'Can view' },
+                          { value: 'editor', label: 'Can edit' }
+                        ]}
+                      />
                     </div>
 
                     <div style={{
                       fontSize: '12px',
-                      color: 'var(--muted)',
-                      backgroundColor: 'var(--bg)',
+                      color: 'var(--text-secondary)',
+                      backgroundColor: 'var(--surface-muted)',
                       border: '1px solid var(--border)',
                       borderRadius: '6px',
                       padding: '6px 10px'
                     }}>
                       {shareVisibility === 'signed-in'
-                        ? (shareRole === 'editor' ? 'Anyone with the link can edit.' : 'Anyone with the link can view.')
+                        ? (shareRole === 'editor' ? 'Anyone signed in with the link can edit.' : 'Anyone signed in with the link can view.')
                         : (shareRole === 'editor' ? 'Only invited accounts can edit.' : 'Only invited accounts can view.')}
                     </div>
                   </div>
@@ -607,7 +856,7 @@ export const Navbar = ({
                           height: '32px',
                           padding: '0 10px',
                           fontSize: '12px',
-                          borderColor: (inviteValidationError || inviteError) ? 'var(--danger)' : undefined
+                          borderColor: (inviteValidationError || inviteError) ? 'var(--danger-dot)' : undefined
                         }}
                       />
                       <button
@@ -620,7 +869,7 @@ export const Navbar = ({
                       </button>
                     </div>
                     {(inviteValidationError || inviteError) && (
-                      <div style={{ fontSize: '11.5px', color: 'var(--danger)' }}>{inviteValidationError || inviteError}</div>
+                      <div style={{ fontSize: '12px', color: 'var(--danger-text)' }}>{inviteValidationError || inviteError}</div>
                     )}
                     {invitedEmails.length > 0 && (
                       <div style={{
@@ -632,15 +881,15 @@ export const Navbar = ({
                         paddingRight: invitedEmails.length > 3 ? '4px' : '0'
                       }}>
                         {invitedEmails.map((email) => (
-                          <div key={email} style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', fontSize: '12px', color: 'var(--text)', backgroundColor: 'var(--bg)', padding: '4px 8px', borderRadius: '4px' }}>
+                          <div key={email} style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', fontSize: '12px', color: 'var(--text)', backgroundColor: 'var(--surface-muted)', padding: '4px 8px', borderRadius: '6px' }}>
                             <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{email}</span>
                             <button
                               onClick={() => handleRemoveInviteEmail(email)}
                               title="Revoke access"
                               className="cs-btn-ghost cs-btn-danger"
-                              style={{ padding: '0 6px', fontSize: '13px', height: '20px' }}
+                              style={{ padding: '0 4px', height: '20px' }}
                             >
-                              ×
+                              <CloseIcon size={13} />
                             </button>
                           </div>
                         ))}
@@ -651,7 +900,7 @@ export const Navbar = ({
 
                 {activeUsers.length > 0 && (
                   <div style={{ display: 'flex', flexDirection: 'column', gap: '8px', paddingTop: '10px', borderTop: '1px solid var(--border)' }}>
-                    <div style={{ fontSize: '11px', fontWeight: 600, color: 'var(--muted)', letterSpacing: '0.5px', textTransform: 'uppercase' }}>
+                    <div style={{ fontSize: '12px', fontWeight: 500, color: 'var(--text-secondary)' }}>
                       Active now ({activeUsers.length})
                     </div>
                     <div style={{
@@ -675,8 +924,8 @@ export const Navbar = ({
                             <span
                               title={`${u.activeFile}${u.activeLine ? `:${u.activeLine}` : ''}`}
                               style={{
-                                fontSize: '11px',
-                                color: 'var(--muted)',
+                                fontSize: '12px',
+                                color: 'var(--text-muted)',
                                 fontFamily: 'monospace',
                                 flexShrink: 0,
                                 maxWidth: '120px',
@@ -704,9 +953,9 @@ export const Navbar = ({
               onClick={() => setOpenMenu(prev => (prev === 'more' ? null : 'more'))}
               title="More workspace actions"
               className="cs-btn-secondary"
-              style={{ width: '32px', height: '32px', padding: 0, fontSize: '15px' }}
+              style={{ width: '36px', height: '36px', padding: 0 }}
             >
-              ⋯
+              <MoreHorizontalIcon size={16} />
             </button>
 
             {openMenu === 'more' && (
@@ -716,7 +965,7 @@ export const Navbar = ({
                   position: 'absolute',
                   top: '40px',
                   right: 0,
-                  width: '210px',
+                  width: '220px',
                   padding: '6px',
                   display: 'flex',
                   flexDirection: 'column',
@@ -731,10 +980,13 @@ export const Navbar = ({
                       onOpenCommandPalette();
                     }}
                     className="cs-nav-item"
-                    style={{ width: '100%', padding: '8px 10px', fontSize: '13px', textAlign: 'left', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}
+                    style={{ width: '100%', padding: '7px 8px', fontSize: '13px', textAlign: 'left', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}
                   >
-                    <span>Command Palette</span>
-                    <span style={{ fontSize: '11px', color: 'var(--muted)', fontFamily: 'monospace' }}>Ctrl+K</span>
+                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: '8px' }}>
+                      <CommandIcon size={15} color="var(--text-muted)" />
+                      <span>Command Palette</span>
+                    </span>
+                    <span className="cs-kbd">Ctrl+K</span>
                   </button>
                 )}
                 {onDownloadZip && (
@@ -744,8 +996,9 @@ export const Navbar = ({
                       onDownloadZip();
                     }}
                     className="cs-nav-item"
-                    style={{ width: '100%', padding: '8px 10px', fontSize: '13px', textAlign: 'left', display: 'flex', alignItems: 'center', gap: '8px' }}
+                    style={{ width: '100%', padding: '7px 8px', fontSize: '13px', textAlign: 'left', display: 'flex', alignItems: 'center', gap: '8px' }}
                   >
+                    <DownloadIcon size={15} color="var(--text-muted)" />
                     <span>Export ZIP</span>
                   </button>
                 )}
@@ -756,10 +1009,13 @@ export const Navbar = ({
                       onOpenShortcuts();
                     }}
                     className="cs-nav-item"
-                    style={{ width: '100%', padding: '8px 10px', fontSize: '13px', textAlign: 'left', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}
+                    style={{ width: '100%', padding: '7px 8px', fontSize: '13px', textAlign: 'left', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}
                   >
-                    <span>Keyboard Shortcuts</span>
-                    <span style={{ fontSize: '11px', color: 'var(--muted)', fontFamily: 'monospace' }}>?</span>
+                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: '8px' }}>
+                      <KeyboardIcon size={15} color="var(--text-muted)" />
+                      <span>Keyboard Shortcuts</span>
+                    </span>
+                    <span className="cs-kbd">?</span>
                   </button>
                 )}
                 {onOpenTour && (
@@ -769,20 +1025,23 @@ export const Navbar = ({
                       onOpenTour();
                     }}
                     className="cs-nav-item"
-                    style={{ width: '100%', padding: '8px 10px', fontSize: '13px', textAlign: 'left' }}
+                    style={{ width: '100%', padding: '7px 8px', fontSize: '13px', textAlign: 'left', display: 'flex', alignItems: 'center', gap: '8px' }}
                   >
-                    Workspace Tour
+                    <CompassIcon size={15} color="var(--text-muted)" />
+                    <span>Workspace Tour</span>
                   </button>
                 )}
+                <div style={{ height: '1px', backgroundColor: 'var(--border)', margin: '4px 0' }} />
                 <button
                   onClick={() => {
                     setOpenMenu(null);
                     navigate('/');
                   }}
                   className="cs-nav-item"
-                  style={{ width: '100%', padding: '8px 10px', fontSize: '13px', textAlign: 'left' }}
+                  style={{ width: '100%', padding: '7px 8px', fontSize: '13px', textAlign: 'left', display: 'flex', alignItems: 'center', gap: '8px' }}
                 >
-                  All Workspaces
+                  <FolderIcon size={15} color="var(--text-muted)" />
+                  <span>All Workspaces</span>
                 </button>
               </div>
             )}
@@ -793,33 +1052,24 @@ export const Navbar = ({
           <div style={{ position: 'relative' }}>
             <button
               onClick={() => setOpenMenu(prev => (prev === 'profile' ? null : 'profile'))}
-              title="Account menu"
+              title={user.name}
+              aria-label="Account menu"
               className="cs-btn-secondary"
               style={{
-                height: '32px',
-                padding: '0 10px 0 4px',
+                height: '36px',
+                padding: '0 9px 0 4px',
                 borderRadius: '999px',
-                gap: '8px'
+                gap: '6px'
               }}
             >
               <Avatar name={user.name} picture={user.picture} size={24} />
-              <span className="cs-hide-mobile" style={{ fontSize: '12.5px', fontWeight: 500 }}>
-                {user.name}
-              </span>
-              {user.isAdmin && (
-                <span className="cs-hide-mobile" style={{
-                  fontSize: '10px',
-                  fontWeight: 600,
-                  color: '#C7D2FE',
-                  backgroundColor: 'rgba(99, 102, 241, 0.2)',
-                  border: '1px solid rgba(99, 102, 241, 0.4)',
-                  padding: '1px 6px',
-                  borderRadius: '999px'
-                }}>
+              {user.isAdmin && pageLabel === 'Admin Console' && (
+                <span className="cs-pill cs-hide-mobile" style={{ padding: '1px 7px' }}>
+                  <span style={{ width: '5px', height: '5px', borderRadius: '50%', backgroundColor: 'var(--text)' }} />
                   Admin
                 </span>
               )}
-              <span style={{ fontSize: '10px', color: 'var(--muted)' }}>▾</span>
+              <ChevronDownIcon size={13} color="var(--text-secondary)" />
             </button>
 
             {openMenu === 'profile' && (
@@ -829,11 +1079,11 @@ export const Navbar = ({
                   position: 'absolute',
                   top: '40px',
                   right: 0,
-                  width: '250px',
+                  width: '272px',
                   padding: '12px',
                   display: 'flex',
                   flexDirection: 'column',
-                  gap: '10px',
+                  gap: '8px',
                   zIndex: 200
                 }}
               >
@@ -844,23 +1094,25 @@ export const Navbar = ({
                       <span style={{ fontSize: '13px', fontWeight: 600, color: 'var(--text)', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
                         {user.name}
                       </span>
-                      {user.isAdmin && (
-                        <span style={{
-                          fontSize: '10px',
-                          fontWeight: 600,
-                          color: '#C7D2FE',
-                          backgroundColor: 'rgba(99, 102, 241, 0.2)',
-                          padding: '1px 6px',
-                          borderRadius: '999px',
-                          flexShrink: 0
-                        }}>
+                      {planLabel && (
+                        <span className="cs-pill" style={{ padding: '1px 6px', fontSize: '11px', flexShrink: 0 }}>
+                          {planLabel}
+                        </span>
+                      )}
+                      {user.isAdmin && pageLabel === 'Admin Console' && (
+                        <span className="cs-pill" style={{ padding: '1px 6px', flexShrink: 0 }}>
                           Admin
                         </span>
                       )}
                     </div>
-                    <div style={{ fontSize: '12px', color: 'var(--muted)', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                    <div style={{ fontSize: '12px', color: 'var(--text-muted)', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
                       {user.email}
                     </div>
+                    {storageSummary && (
+                      <div style={{ fontSize: '11.5px', color: 'var(--text-secondary)', marginTop: '2px', fontVariantNumeric: 'tabular-nums' }}>
+                        {storageSummary}
+                      </div>
+                    )}
                   </div>
                 </div>
 
@@ -876,27 +1128,49 @@ export const Navbar = ({
                       padding: '7px 8px',
                       fontSize: '13px',
                       textAlign: 'left',
-                      color: '#C7D2FE',
+                      color: 'var(--text)',
+                      fontWeight: 500,
                       display: 'flex',
                       alignItems: 'center',
                       justifyContent: 'space-between'
                     }}
                   >
-                    <span>{pageLabel === 'Admin Console' ? 'Workspaces' : 'Admin Console'}</span>
-                    <span style={{ fontSize: '11px', color: 'var(--muted)' }}>→</span>
+                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: '8px' }}>
+                      <ShieldIcon size={15} color="var(--text-muted)" />
+                      <span>{pageLabel === 'Admin Console' ? 'Workspaces' : 'Admin Console'}</span>
+                    </span>
+                    <ArrowRightIcon size={14} color="var(--text-muted)" />
                   </button>
                 )}
 
-                {(onConnectGithub || onDisconnectGithub) && (
-                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px', paddingBottom: '10px', borderBottom: '1px solid var(--border)' }}>
+                <button
+                  onClick={() => {
+                    setOpenMenu(null);
+                    if (onOpenSettings) {
+                      onOpenSettings();
+                    } else {
+                      navigate('/?tab=settings');
+                    }
+                  }}
+                  className="cs-nav-item"
+                  style={{ width: '100%', padding: '7px 8px', fontSize: '13px', textAlign: 'left', color: 'var(--text)', display: 'flex', alignItems: 'center', gap: '8px' }}
+                >
+                  <SettingsIcon size={15} color="var(--text-secondary)" />
+                  <span>Settings</span>
+                </button>
+
+                {!onOpenSettings && (onConnectGithub || onDisconnectGithub) && (
+                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px', padding: '6px 0 8px', borderBottom: '1px solid var(--border)' }}>
                     <div style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '12.5px', color: 'var(--text)', minWidth: 0 }}>
-                      <GithubMark />
+                      <GitBranchIcon size={15} color="var(--text-secondary)" />
                       <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
                         {githubExpired
                           ? `@${githubUsername || 'GitHub'} (expired)`
-                          : githubConnected
+                          : githubConnected && githubUsername
                             ? `@${githubUsername}`
-                            : 'GitHub not linked'}
+                            : githubUsername
+                              ? `@${githubUsername}`
+                              : 'GitHub not linked'}
                       </span>
                     </div>
                     {githubExpired && onConnectGithub ? (
@@ -906,7 +1180,7 @@ export const Navbar = ({
                           onConnectGithub();
                         }}
                         className="cs-btn-primary"
-                        style={{ height: '26px', padding: '0 8px', fontSize: '11.5px', flexShrink: 0 }}
+                        style={{ height: '26px', padding: '0 8px', fontSize: '12px', flexShrink: 0 }}
                       >
                         Reconnect
                       </button>
@@ -916,8 +1190,8 @@ export const Navbar = ({
                           setOpenMenu(null);
                           onDisconnectGithub();
                         }}
-                        className="cs-btn-danger-outline"
-                        style={{ height: '26px', padding: '0 8px', fontSize: '11.5px', flexShrink: 0 }}
+                        className="cs-btn-secondary"
+                        style={{ height: '26px', padding: '0 8px', fontSize: '12px', flexShrink: 0 }}
                       >
                         Disconnect
                       </button>
@@ -928,11 +1202,26 @@ export const Navbar = ({
                           onConnectGithub();
                         }}
                         className="cs-btn-secondary"
-                        style={{ height: '26px', padding: '0 8px', fontSize: '11.5px', flexShrink: 0 }}
+                        style={{ height: '26px', padding: '0 8px', fontSize: '12px', flexShrink: 0 }}
                       >
                         Connect
                       </button>
                     ) : null}
+                  </div>
+                )}
+
+                {!onOpenSettings && (
+                  <div style={{
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: '6px',
+                    padding: '6px 0 8px',
+                    borderBottom: '1px solid var(--border)'
+                  }}>
+                    <span style={{ fontSize: '12px', fontWeight: 500, color: 'var(--text-secondary)' }}>
+                      Appearance
+                    </span>
+                    <ThemeModeToggle compact />
                   </div>
                 )}
 
@@ -943,41 +1232,52 @@ export const Navbar = ({
                       onOpenPlans();
                     }}
                     className="cs-nav-item"
-                    style={{ width: '100%', padding: '7px 8px', fontSize: '13px', textAlign: 'left', color: 'var(--text)' }}
+                    style={{ width: '100%', padding: '7px 8px', fontSize: '13px', textAlign: 'left', color: 'var(--text)', display: 'flex', alignItems: 'center', gap: '8px' }}
                   >
-                    Plans & limits
+                    <LayersIcon size={15} color="var(--text-secondary)" />
+                    <span>Plans & limits</span>
                   </button>
                 )}
 
-                {onOpenTour && (
+                {!onOpenSettings && onOpenTour && (
                   <button
                     onClick={() => {
                       setOpenMenu(null);
                       onOpenTour();
                     }}
                     className="cs-nav-item"
-                    style={{ width: '100%', padding: '7px 8px', fontSize: '13px', textAlign: 'left', color: 'var(--text)' }}
+                    style={{ width: '100%', padding: '7px 8px', fontSize: '13px', textAlign: 'left', color: 'var(--text)', display: 'flex', alignItems: 'center', gap: '8px' }}
                   >
-                    Quick tour
+                    <CompassIcon size={15} color="var(--text-secondary)" />
+                    <span>Quick tour</span>
                   </button>
                 )}
 
                 {onLogout && (
-                  <button
-                    onClick={() => {
-                      setOpenMenu(null);
-                      onLogout();
-                    }}
-                    className="cs-nav-item cs-btn-danger"
-                    style={{ width: '100%', padding: '7px 8px', fontSize: '13px', textAlign: 'left', color: 'var(--muted)' }}
-                  >
-                    Sign out
-                  </button>
+                  <>
+                    <div style={{ height: '1px', backgroundColor: 'var(--border)', margin: '2px 0' }} />
+                    <button
+                      onClick={() => {
+                        setOpenMenu(null);
+                        onLogout();
+                      }}
+                      className="cs-nav-item cs-btn-danger"
+                      style={{ width: '100%', padding: '7px 8px', fontSize: '13px', textAlign: 'left', display: 'flex', alignItems: 'center', gap: '8px' }}
+                    >
+                      <LogOutIcon size={15} color="currentColor" />
+                      <span>Sign out</span>
+                    </button>
+                  </>
                 )}
               </div>
             )}
           </div>
         )}
+
+        {!user && (
+          <ThemeModeToggle compact fullWidth={false} />
+        )}
+      </div>
       </div>
     </header>
   );

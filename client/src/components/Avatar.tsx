@@ -10,7 +10,7 @@ interface AvatarProps {
   title?: string;
 }
 
-const AVATAR_PALETTE = ['#4F46E5', '#6366F1', '#7C3AED', '#0284C7', '#059669'];
+const AVATAR_PALETTE = ['#27272A', '#334155', '#1E3A5F', '#1F4E5F', '#3F3F46'];
 
 const getAvatarColor = (seed: string) => {
   let hash = 0;
@@ -66,7 +66,7 @@ export const Avatar = ({
             height: `${size}px`,
             borderRadius: '50%',
             objectFit: 'cover',
-            border: isSpeaking ? '2px solid var(--success)' : (ringColor ? `2px solid ${ringColor}` : '1px solid var(--border)'),
+            border: isSpeaking ? '2px solid var(--success-dot)' : (ringColor ? `2px solid ${ringColor}` : '1px solid var(--border)'),
             backgroundColor: avatarBg
           }}
         />
@@ -82,8 +82,8 @@ export const Avatar = ({
           justifyContent: 'center',
           fontSize: `${Math.max(10, Math.round(size * 0.38))}px`,
           fontWeight: 600,
-          border: isSpeaking ? '2px solid var(--success)' : (ringColor ? `2px solid ${ringColor}` : '1px solid var(--border)'),
-          letterSpacing: '0.3px',
+          border: isSpeaking ? '2px solid var(--success-dot)' : (ringColor ? `2px solid ${ringColor}` : '1px solid var(--border)'),
+          letterSpacing: '0.2px',
           userSelect: 'none'
         }}>
           {initials}
@@ -98,7 +98,7 @@ export const Avatar = ({
           width: size <= 24 ? '7px' : '8px',
           height: size <= 24 ? '7px' : '8px',
           borderRadius: '50%',
-          backgroundColor: 'var(--success)',
+          backgroundColor: 'var(--success-dot)',
           border: '1.5px solid var(--surface)'
         }} />
       )}

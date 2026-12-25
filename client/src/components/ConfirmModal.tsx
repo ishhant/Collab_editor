@@ -44,22 +44,31 @@ export const ConfirmModal = ({
   const requiresTypedConfirm = Boolean(confirmTextToType.trim());
   const typedMatches = !requiresTypedConfirm || typedText.trim() === confirmTextToType.trim();
 
-  const btnStyle = variant === 'primary'
-    ? {
-        border: '1px solid var(--accent)',
-        backgroundColor: 'var(--accent)',
-        color: '#FFFFFF'
-      }
+  const calloutClass = variant === 'danger'
+    ? 'cs-callout-danger'
     : variant === 'warning'
+      ? 'cs-callout-warning'
+      : 'cs-callout-neutral';
+
+  const confirmStyle = !typedMatches
+    ? {
+        backgroundColor: 'var(--surface-muted)',
+        color: 'var(--text-disabled)',
+        border: '1px solid var(--border)',
+        cursor: 'not-allowed'
+      }
+    : variant === 'danger'
       ? {
-          border: '1px solid var(--warning)',
-          backgroundColor: 'var(--warning)',
-          color: '#0B0D10'
+          backgroundColor: '#DC2626',
+          color: '#FFFFFF',
+          border: '1px solid #DC2626',
+          cursor: 'pointer'
         }
       : {
-          border: '1px solid var(--danger)',
-          backgroundColor: 'var(--danger)',
-          color: '#0B0D10'
+          backgroundColor: 'var(--primary)',
+          color: 'var(--primary-fg)',
+          border: '1px solid var(--primary)',
+          cursor: 'pointer'
         };
 
   return (
@@ -68,7 +77,7 @@ export const ConfirmModal = ({
       style={{
         position: 'fixed',
         inset: 0,
-        backgroundColor: 'rgba(0, 0, 0, 0.72)',
+        backgroundColor: 'var(--backdrop)',
         display: 'flex',
         alignItems: 'center',
         justifyContent: 'center',
@@ -83,7 +92,6 @@ export const ConfirmModal = ({
           width: '100%',
           maxWidth: '440px',
           padding: '24px',
-          borderRadius: '12px',
           display: 'flex',
           flexDirection: 'column',
           gap: '14px'
@@ -93,21 +101,21 @@ export const ConfirmModal = ({
           <h3 style={{ margin: 0, fontSize: '16px', fontWeight: 600, color: 'var(--text)' }}>
             {title}
           </h3>
-          <p style={{ margin: 0, fontSize: '13.5px', color: 'var(--muted)', lineHeight: 1.55 }}>
+          <p style={{ margin: 0, fontSize: '13.5px', color: 'var(--text-secondary)', lineHeight: 1.55 }}>
             {description}
           </p>
         </div>
 
         {impactSummary && (
-          <div style={{
-            padding: '10px 12px',
-            borderRadius: '8px',
-            backgroundColor: variant === 'danger' ? 'var(--danger-soft)' : variant === 'warning' ? 'var(--warning-soft)' : 'var(--accent-soft)',
-            border: `1px solid ${variant === 'danger' ? 'rgba(248, 113, 113, 0.32)' : variant === 'warning' ? 'rgba(251, 191, 36, 0.32)' : 'rgba(99, 102, 241, 0.32)'}`,
-            fontSize: '12.5px',
-            color: variant === 'danger' ? 'var(--danger)' : variant === 'warning' ? 'var(--warning)' : '#C7D2FE',
-            lineHeight: 1.45
-          }}>
+          <div
+            className={calloutClass}
+            style={{
+              padding: '10px 12px',
+              borderRadius: '6px',
+              fontSize: '12.5px',
+              lineHeight: 1.45
+            }}
+          >
             {impactSummary}
           </div>
         )}
@@ -131,7 +139,7 @@ export const ConfirmModal = ({
         {requiresTypedConfirm && (
           <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
             <label style={{ fontSize: '12.5px', fontWeight: 500, color: 'var(--text)' }}>
-              Type <span style={{ fontFamily: 'monospace', color: 'var(--danger)' }}>{confirmTextToType}</span> to confirm
+              Type <span style={{ fontFamily: 'monospace', color: 'var(--danger-text)' }}>{confirmTextToType}</span> to confirm
             </label>
             <input
               autoFocus
@@ -160,11 +168,9 @@ export const ConfirmModal = ({
               height: '36px',
               padding: '0 16px',
               fontSize: '13px',
-              fontWeight: 600,
+              fontWeight: 500,
               borderRadius: '6px',
-              cursor: typedMatches ? 'pointer' : 'not-allowed',
-              opacity: typedMatches ? 1 : 0.42,
-              ...btnStyle
+              ...confirmStyle
             }}
           >
             {confirmLabel}

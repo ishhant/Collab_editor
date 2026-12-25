@@ -4,6 +4,25 @@ import { useAuth } from '../context/AuthContext';
 import { Navbar } from '../components/Navbar';
 import { Avatar } from '../components/Avatar';
 import { ConfirmModal } from '../components/ConfirmModal';
+import { CustomSelect } from '../components/CustomSelect';
+import {
+  LayoutGridIcon,
+  UsersIcon,
+  FolderIcon,
+  SettingsIcon,
+  FileTextIcon,
+  MoreHorizontalIcon,
+  ArrowLeftIcon,
+  EyeIcon,
+  LockIcon,
+  UnlockIcon,
+  TrashIcon,
+  BanIcon,
+  UserCheckIcon,
+  ShieldIcon,
+  LayersIcon,
+  PlusIcon
+} from '../components/Icons';
 import { useToast } from '../components/Toast';
 import { formatBytes, formatDateShort, formatDateTime, formatRelativeTime } from '../utils/format';
 
@@ -106,6 +125,7 @@ interface AdminWorkspaceRow {
   fileCount: number;
   totalBytes: number;
   isTestLike: boolean;
+  isArchived?: boolean;
   githubRepo: string;
   githubBranch: string;
   shareVisibility: 'signed-in' | 'invited';
@@ -150,9 +170,9 @@ const DEFAULT_SETTINGS: SystemSettingsState = {
 
 const formatAccessDescription = (visibility: 'signed-in' | 'invited', role: 'editor' | 'viewer') => {
   if (visibility === 'signed-in') {
-    return role === 'editor' ? 'Anyone with the link can edit' : 'Anyone with the link can view';
+    return role === 'editor' ? 'Anyone with link · Edit' : 'Anyone with link · View';
   }
-  return role === 'editor' ? 'Invited only (can edit)' : 'Invited only (view-only)';
+  return role === 'editor' ? 'Invited · Edit' : 'Invited · View';
 };
 
 const formatDurationUptime = (seconds: number) => {
@@ -167,6 +187,14 @@ const formatDurationUptime = (seconds: number) => {
 
 const formatAuditActionLabel = (action: string) => {
   switch (action) {
+    case 'user_sign_in': return 'User signed in';
+    case 'workspace_create': return 'Workspace created';
+    case 'workspace_sample': return 'Sample launched';
+    case 'workspace_import_github': return 'GitHub imported';
+    case 'workspace_import_zip': return 'ZIP uploaded';
+    case 'workspace_delete': return 'Workspace deleted';
+    case 'share_link_reset': return 'Invite link reset';
+    case 'bulk_lock_workspaces': return 'Legacy links locked';
     case 'reveal_email': return 'Email revealed';
     case 'admin_inspect_workspace': return 'Admin view opened';
     case 'suspend_user': return 'User suspended';
@@ -179,31 +207,35 @@ const formatAuditActionLabel = (action: string) => {
     case 'delete_workspace': return 'Workspace deleted';
     case 'update_announcement': return 'Announcement updated';
     case 'update_settings': return 'Settings updated';
-    default: return action;
+    case 'workspace.create': return 'Workspace created';
+    case 'user.force_sign_out': return 'Force sign out';
+    default: {
+      const normalized = action.replace(/[._]+/g, ' ').trim();
+      return normalized ? normalized.charAt(0).toUpperCase() + normalized.slice(1) : action;
+    }
   }
 };
 
 const getAnnouncementStyleTokens = (style: AnnouncementStyle) => {
   switch (style) {
     case 'green':
-      return { bg: 'var(--success-soft)', color: 'var(--success)', label: 'Green' };
+      return { bg: 'var(--success-bg)', color: 'var(--success-text)', border: 'var(--success-border)', dot: 'var(--success-dot)', label: 'Green' };
     case 'amber':
-      return { bg: 'var(--warning-soft)', color: 'var(--warning)', label: 'Amber' };
+      return { bg: 'var(--warning-bg)', color: 'var(--warning-text)', border: 'var(--warning-border)', dot: 'var(--warning-dot)', label: 'Amber' };
     case 'red':
-      return { bg: 'var(--danger-soft)', color: 'var(--danger)', label: 'Red' };
+      return { bg: 'var(--danger-bg)', color: 'var(--danger-text)', border: 'var(--danger-border)', dot: 'var(--danger-dot)', label: 'Red' };
     case 'neutral':
     default:
-      return { bg: 'var(--accent-soft)', color: '#C7D2FE', label: 'Neutral' };
+      return { bg: 'var(--surface-muted)', color: 'var(--text-secondary)', border: 'var(--border)', dot: 'var(--text-muted)', label: 'Neutral' };
   }
 };
 
 const NavIcon = ({ section }: { section: AdminSection }) => {
-  const props = { width: 16, height: 16, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', strokeWidth: 1.8, strokeLinecap: 'round' as const, strokeLinejoin: 'round' as const };
-  if (section === 'overview') return <svg {...props}><rect x="3" y="3" width="7" height="7" rx="1" /><rect x="14" y="3" width="7" height="7" rx="1" /><rect x="3" y="14" width="7" height="7" rx="1" /><rect x="14" y="14" width="7" height="7" rx="1" /></svg>;
-  if (section === 'users') return <svg {...props}><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2" /><circle cx="9" cy="7" r="4" /><path d="M23 21v-2a4 4 0 0 0-3-3.87" /><path d="M16 3.13a4 4 0 0 1 0 7.75" /></svg>;
-  if (section === 'workspaces') return <svg {...props}><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z" /></svg>;
-  if (section === 'settings') return <svg {...props}><circle cx="12" cy="12" r="3" /><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" /></svg>;
-  return <svg {...props}><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" /><polyline points="14 2 14 8 20 8" /><line x1="8" y1="13" x2="16" y2="13" /><line x1="8" y1="17" x2="13" y2="17" /></svg>;
+  if (section === 'overview') return <LayoutGridIcon size={16} />;
+  if (section === 'users') return <UsersIcon size={16} />;
+  if (section === 'workspaces') return <FolderIcon size={16} />;
+  if (section === 'settings') return <SettingsIcon size={16} />;
+  return <FileTextIcon size={16} />;
 };
 
 export const Admin = () => {
@@ -276,7 +308,7 @@ export const Admin = () => {
 
   const [suspensionReasonInput, setSuspensionReasonInput] = useState('');
   const [pendingConfirm, setPendingConfirm] = useState<{
-    type: 'user-suspend' | 'user-role' | 'user-plan' | 'workspace-delete' | 'workspace-moderate' | 'save-controls' | 'clear-announcement';
+    type: 'user-suspend' | 'user-role' | 'user-plan' | 'workspace-delete' | 'workspace-moderate' | 'bulk-lock-legacy' | 'save-controls' | 'clear-announcement';
     title: string;
     description: string;
     impactSummary: string;
@@ -562,6 +594,19 @@ export const Admin = () => {
       } finally {
         setBusyRoomId(null);
       }
+    } else if (action.type === 'bulk-lock-legacy') {
+      try {
+        const res = await fetch(`${API_URL}/api/admin/workspaces/bulk-lock`, {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${token}` }
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || 'Failed to lock legacy links');
+        showToast(`Restricted ${data.lockedCount || 0} legacy workspaces to Invited · View`);
+        await fetchAllAdminData();
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : 'Failed to lock legacy links', 'error');
+      }
     } else if (action.type === 'save-controls') {
       await commitSettingsUpdate(
         {
@@ -579,6 +624,8 @@ export const Admin = () => {
       await commitSettingsUpdate({ announcementText: '', announcementExpiresAt: null }, 'Announcement cleared');
     }
   };
+
+  const legacyPublicCount = workspaces.filter((ws) => ws.shareVisibility === 'signed-in').length;
 
   const filteredUsers = users
     .filter((u) => {
@@ -684,17 +731,18 @@ export const Admin = () => {
       ) : !user || !user.isAdmin ? (
         <div style={{ flex: 1, display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '24px' }}>
           <div className="cs-modal" style={{ width: '100%', maxWidth: '420px', padding: '32px', textAlign: 'center', display: 'flex', flexDirection: 'column', gap: '14px', alignItems: 'center' }}>
-            <span style={{ fontSize: '11px', fontWeight: 600, color: 'var(--danger)', backgroundColor: 'var(--danger-soft)', padding: '3px 10px', borderRadius: '999px', textTransform: 'uppercase', letterSpacing: '0.5px' }}>
+            <span className="cs-pill" style={{ fontSize: '12px', fontWeight: 500 }}>
+              <span style={{ width: '6px', height: '6px', borderRadius: '50%', backgroundColor: 'var(--danger-dot)' }} />
               403 Restricted
             </span>
             <h1 style={{ margin: 0, fontSize: '20px', fontWeight: 600 }}>Admin access required</h1>
-            <p style={{ margin: 0, fontSize: '13.5px', color: 'var(--muted)', lineHeight: 1.5 }}>
+            <p style={{ margin: 0, fontSize: '14px', color: 'var(--text-secondary)', lineHeight: 1.5 }}>
               Your account does not have administrator permissions for this console.
             </p>
             <button
               onClick={() => navigate('/')}
               className="cs-btn-primary"
-              style={{ height: '38px', padding: '0 18px', fontSize: '13px', marginTop: '4px' }}
+              style={{ height: '38px', padding: '0 18px', fontSize: '13.5px', marginTop: '4px' }}
             >
               Back to Workspaces
             </button>
@@ -707,7 +755,7 @@ export const Admin = () => {
             style={{
               width: '236px',
               minWidth: '236px',
-              backgroundColor: 'var(--surface)',
+              backgroundColor: 'var(--surface-muted)',
               borderRight: '1px solid var(--border)',
               padding: '20px 12px',
               display: 'flex',
@@ -717,16 +765,16 @@ export const Admin = () => {
               overflowY: 'auto'
             }}
           >
-            <div style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>
-              <div style={{ fontSize: '11.5px', fontWeight: 600, color: 'var(--muted)', padding: '0 10px 8px' }}>
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '2px' }}>
+              <div style={{ fontSize: '12px', fontWeight: 500, color: 'var(--text-secondary)', padding: '0 10px 8px' }}>
                 Administration
               </div>
               {([
-                { id: 'overview' as const, label: 'Overview', badge: stats.liveOnlineUsers > 0 ? `${stats.liveOnlineUsers} live` : '' },
-                { id: 'users' as const, label: 'Users', badge: String(users.length) },
-                { id: 'workspaces' as const, label: 'Workspaces', badge: String(workspaces.length) },
-                { id: 'settings' as const, label: 'Settings', badge: (announcementDirty || controlsDirty) ? '•' : '' },
-                { id: 'audit-log' as const, label: 'Audit log', badge: stats.recentAuditCount > 0 ? String(stats.recentAuditCount) : '' }
+                { id: 'overview' as const, label: 'Overview', badge: stats.liveOnlineUsers > 0 ? `${stats.liveOnlineUsers} live` : '', dirty: false },
+                { id: 'users' as const, label: 'Users', badge: String(users.length), dirty: false },
+                { id: 'workspaces' as const, label: 'Workspaces', badge: String(workspaces.length), dirty: false },
+                { id: 'settings' as const, label: 'Settings', badge: '', dirty: announcementDirty || controlsDirty },
+                { id: 'audit-log' as const, label: 'Audit log', badge: stats.recentAuditCount > 0 ? String(stats.recentAuditCount) : '', dirty: false }
               ]).map((item) => {
                 const active = activeSection === item.id;
                 return (
@@ -736,52 +784,52 @@ export const Admin = () => {
                     className="cs-nav-item"
                     style={{
                       width: '100%',
-                      padding: '9px 10px',
+                      padding: '8px 10px',
                       display: 'flex',
                       alignItems: 'center',
                       justifyContent: 'space-between',
                       gap: '8px',
                       fontSize: '13.5px',
                       fontWeight: active ? 600 : 500,
-                      backgroundColor: active ? 'var(--accent-soft)' : 'transparent',
-                      color: active ? '#C7D2FE' : 'var(--muted)'
+                      backgroundColor: active ? 'var(--surface)' : 'transparent',
+                      color: active ? 'var(--text)' : 'var(--text-secondary)',
+                      border: active ? '1px solid var(--border)' : '1px solid transparent'
                     }}
                   >
                     <span style={{ display: 'inline-flex', alignItems: 'center', gap: '9px' }}>
                       <NavIcon section={item.id} />
                       <span>{item.label}</span>
                     </span>
-                    {item.badge && (
-                      <span style={{
-                        fontSize: '11px',
-                        padding: '1px 7px',
-                        borderRadius: '999px',
-                        backgroundColor: active ? 'rgba(99, 102, 241, 0.25)' : 'var(--bg)',
-                        color: active ? '#E0E7FF' : 'var(--muted)',
-                        border: '1px solid var(--border)'
-                      }}>
+                    {item.dirty ? (
+                      <span style={{ width: '7px', height: '7px', borderRadius: '50%', backgroundColor: 'var(--warning-dot)' }} title="Unsaved changes" />
+                    ) : item.badge ? (
+                      <span className="cs-pill" style={{ padding: '1px 7px', fontSize: '12px' }}>
                         {item.badge}
                       </span>
-                    )}
+                    ) : null}
                   </button>
                 );
               })}
             </div>
 
-            <div style={{ display: 'flex', flexDirection: 'column', gap: '8px', padding: '12px', borderRadius: '8px', backgroundColor: 'var(--bg)', border: '1px solid var(--border)' }}>
-              <div style={{ fontSize: '11.5px', fontWeight: 600, color: 'var(--muted)' }}>System health</div>
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '8px', padding: '12px', borderRadius: '8px', backgroundColor: 'var(--surface)', border: '1px solid var(--border)' }}>
+              <div style={{ fontSize: '12px', fontWeight: 500, color: 'var(--text-secondary)' }}>System health</div>
               <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', fontSize: '12px' }}>
-                <span style={{ color: 'var(--muted)' }}>MongoDB</span>
-                <span style={{ color: systemHealth.databaseConnected ? 'var(--success)' : 'var(--danger)', fontWeight: 600 }}>
+                <span style={{ color: 'var(--text-muted)' }}>MongoDB</span>
+                <span style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', color: systemHealth.databaseConnected ? 'var(--success-text)' : 'var(--danger-text)', fontWeight: 500 }}>
+                  <span style={{ width: '6px', height: '6px', borderRadius: '50%', backgroundColor: systemHealth.databaseConnected ? 'var(--success-dot)' : 'var(--danger-dot)' }} />
                   {systemHealth.databaseConnected ? 'Healthy' : 'Error'}
                 </span>
               </div>
               <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', fontSize: '12px' }}>
-                <span style={{ color: 'var(--muted)' }}>WebSockets</span>
-                <span style={{ color: 'var(--success)', fontWeight: 600 }}>Ready</span>
+                <span style={{ color: 'var(--text-muted)' }}>WebSockets</span>
+                <span style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', color: 'var(--success-text)', fontWeight: 500 }}>
+                  <span style={{ width: '6px', height: '6px', borderRadius: '50%', backgroundColor: 'var(--success-dot)' }} />
+                  Ready
+                </span>
               </div>
               <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', fontSize: '12px' }}>
-                <span style={{ color: 'var(--muted)' }}>Uptime</span>
+                <span style={{ color: 'var(--text-muted)' }}>Uptime</span>
                 <span style={{ color: 'var(--text)', fontFamily: 'monospace' }}>{formatDurationUptime(systemHealth.uptimeSeconds)}</span>
               </div>
             </div>
@@ -799,17 +847,17 @@ export const Admin = () => {
                 borderBottom: '1px solid var(--border)'
               }}>
                 <div>
-                  <h1 style={{ margin: 0, fontSize: '26px', fontWeight: 600, letterSpacing: '-0.45px' }}>
+                  <h1 style={{ margin: 0, fontSize: '24px', fontWeight: 600, letterSpacing: '-0.35px' }}>
                     {activeSection === 'overview' && 'Overview'}
                     {activeSection === 'users' && 'Users'}
                     {activeSection === 'workspaces' && 'Workspaces'}
                     {activeSection === 'settings' && 'Settings'}
                     {activeSection === 'audit-log' && 'Audit log'}
                   </h1>
-                  <div style={{ margin: '4px 0 0', fontSize: '13.5px', color: 'var(--muted)', display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
-                    <span>Platform health, moderation, quotas, and audit events.</span>
+                  <div style={{ margin: '4px 0 0', fontSize: '13.5px', color: 'var(--text-secondary)', display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
+                    <span>Platform settings and usage.</span>
                     {systemHealth.generatedAt && (
-                      <span>· Updated {formatDateTime(systemHealth.generatedAt)}</span>
+                      <span style={{ color: 'var(--text-muted)' }}>· Updated {formatDateTime(systemHealth.generatedAt)}</span>
                     )}
                   </div>
                 </div>
@@ -820,7 +868,8 @@ export const Admin = () => {
                     className="cs-btn-secondary"
                     style={{ height: '36px', padding: '0 14px', fontSize: '13px' }}
                   >
-                    ← Workspaces
+                    <ArrowLeftIcon size={15} />
+                    <span>Workspaces</span>
                   </button>
                   <button
                     onClick={() => {
@@ -831,32 +880,47 @@ export const Admin = () => {
                     className="cs-btn-primary"
                     style={{ height: '36px', padding: '0 16px', fontSize: '13px' }}
                   >
-                    {isLoading ? 'Refreshing...' : 'Refresh'}
+                    {isLoading ? (systemHealth.generatedAt ? 'Refreshing...' : 'Loading...') : 'Refresh'}
                   </button>
                 </div>
               </div>
 
               {activeSection === 'overview' && (
+                isLoading && !systemHealth.generatedAt ? (
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}>
+                    <div className="cs-skeleton" style={{ height: '94px', width: '100%' }} />
+                    <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(340px, 1fr))', gap: '16px' }}>
+                      <div className="cs-skeleton" style={{ height: '220px', width: '100%' }} />
+                      <div className="cs-skeleton" style={{ height: '220px', width: '100%' }} />
+                    </div>
+                  </div>
+                ) : (
                 <>
-                  <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))', gap: '12px' }}>
+                  <div
+                    className="cs-card"
+                    style={{
+                      display: 'grid',
+                      gridTemplateColumns: 'repeat(auto-fit, minmax(175px, 1fr))',
+                      gap: '1px',
+                      backgroundColor: 'var(--border)',
+                      overflow: 'hidden'
+                    }}
+                  >
                     {[
                       {
                         label: 'Total users',
                         value: String(stats.totalUsers),
-                        sub: `+${stats.newUsersToday} today · +${stats.newUsers7d} in 7d`,
-                        extra: `${stats.newUsers30d} in last 30d`
+                        sub: `+${stats.newUsersToday} today · +${stats.newUsers7d} in 7d · ${stats.newUsers30d} in 30d`
                       },
                       {
                         label: 'Admins',
                         value: String(stats.adminsCount),
-                        sub: `${stats.githubConnectedUsers} GitHub linked`,
-                        extra: `${stats.activeUsers24h} active in 24h`
+                        sub: `${stats.githubConnectedUsers} GitHub · ${stats.activeUsers24h} active 24h`
                       },
                       {
                         label: 'Workspaces',
                         value: String(stats.totalWorkspaces),
-                        sub: `${formatBytes(stats.totalStorageBytes)} cloud storage`,
-                        extra: `+${stats.newWorkspaces7d} created in 7d`
+                        sub: `${formatBytes(stats.totalStorageBytes)} · +${stats.newWorkspaces7d} in 7d`
                       },
                       {
                         label: 'People online now',
@@ -867,34 +931,38 @@ export const Admin = () => {
                       {
                         label: 'Suspended users',
                         value: String(stats.suspendedUsers),
-                        sub: stats.suspendedUsers > 0 ? 'Click to review' : 'No blocked accounts',
+                        sub: stats.suspendedUsers > 0 ? 'Review accounts' : 'No blocked accounts',
                         onClick: () => {
                           setUserFilter('suspended');
                           navigate('/admin/users');
                         }
                       }
-                    ].map((card) => (
+                    ].map((cell) => (
                       <div
-                        key={card.label}
-                        onClick={card.onClick}
-                        className={`cs-card ${card.onClick ? 'cs-card-interactive' : ''}`}
-                        style={{ padding: '16px 18px', display: 'flex', flexDirection: 'column', gap: '6px' }}
+                        key={cell.label}
+                        onClick={cell.onClick}
+                        className={cell.onClick ? 'cs-list-row' : undefined}
+                        style={{
+                          backgroundColor: 'var(--surface)',
+                          padding: '16px 18px',
+                          display: 'flex',
+                          flexDirection: 'column',
+                          gap: '4px',
+                          cursor: cell.onClick ? 'pointer' : 'default'
+                        }}
                       >
                         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-                          <span style={{ fontSize: '12px', fontWeight: 600, color: 'var(--muted)' }}>
-                            {card.label}
+                          <span style={{ fontSize: '12px', fontWeight: 500, color: 'var(--text-secondary)' }}>
+                            {cell.label}
                           </span>
-                          {card.live && (
-                            <span style={{ width: '8px', height: '8px', borderRadius: '50%', backgroundColor: 'var(--success)' }} />
+                          {cell.live && (
+                            <span style={{ width: '7px', height: '7px', borderRadius: '50%', backgroundColor: 'var(--success-dot)' }} />
                           )}
                         </div>
-                        <div style={{ fontSize: '26px', fontWeight: 600, letterSpacing: '-0.5px', color: 'var(--text)' }}>
-                          {card.value}
+                        <div style={{ fontSize: '24px', fontWeight: 600, letterSpacing: '-0.4px', color: 'var(--text)' }}>
+                          {cell.value}
                         </div>
-                        <div style={{ fontSize: '12px', color: 'var(--muted)' }}>{card.sub}</div>
-                        {card.extra && (
-                          <div style={{ fontSize: '11.5px', color: '#8F9BB0' }}>{card.extra}</div>
-                        )}
+                        <div style={{ fontSize: '12px', color: 'var(--text-muted)' }}>{cell.sub}</div>
                       </div>
                     ))}
                   </div>
@@ -903,36 +971,37 @@ export const Admin = () => {
                     <div className="cs-card" style={{ padding: '20px', display: 'flex', flexDirection: 'column', gap: '14px' }}>
                       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '10px' }}>
                         <div>
-                          <h2 style={{ margin: 0, fontSize: '15.5px', fontWeight: 600 }}>14-Day Activity</h2>
-                          <p style={{ margin: '2px 0 0', fontSize: '12.5px', color: 'var(--muted)' }}>
-                            Daily signups (indigo) and workspaces created (emerald)
+                          <h2 style={{ margin: 0, fontSize: '15px', fontWeight: 600 }}>14-Day activity</h2>
+                          <p style={{ margin: '2px 0 0', fontSize: '12.5px', color: 'var(--text-muted)' }}>
+                            Daily signups and created workspaces
                           </p>
                         </div>
-                        <div style={{ display: 'flex', gap: '12px', fontSize: '12px', color: 'var(--muted)' }}>
+                        <div style={{ display: 'flex', gap: '12px', fontSize: '12px', color: 'var(--text-secondary)' }}>
                           <span style={{ display: 'inline-flex', alignItems: 'center', gap: '5px' }}>
-                            <span style={{ width: '8px', height: '8px', borderRadius: '2px', backgroundColor: 'var(--accent)' }} />
+                            <span style={{ width: '8px', height: '8px', borderRadius: '2px', backgroundColor: 'var(--primary)' }} />
                             Users
                           </span>
                           <span style={{ display: 'inline-flex', alignItems: 'center', gap: '5px' }}>
-                            <span style={{ width: '8px', height: '8px', borderRadius: '2px', backgroundColor: 'var(--success)' }} />
+                            <span style={{ width: '8px', height: '8px', borderRadius: '2px', backgroundColor: 'var(--accent)' }} />
                             Workspaces
                           </span>
                         </div>
                       </div>
 
                       <div style={{
-                        height: '140px',
+                        height: '148px',
                         display: 'flex',
                         alignItems: 'flex-end',
                         gap: '6px',
-                        padding: '12px 10px 4px',
+                        padding: '12px 10px 6px',
                         backgroundColor: 'var(--bg)',
-                        borderRadius: '8px',
+                        borderRadius: '6px',
                         border: '1px solid var(--border)'
                       }}>
-                        {activitySeries.map((day) => {
+                        {activitySeries.map((day, idx) => {
                           const userH = day.users === 0 ? 3 : Math.max(8, Math.round((day.users / maxChartCount) * 96));
                           const wsH = day.workspaces === 0 ? 3 : Math.max(8, Math.round((day.workspaces / maxChartCount) * 96));
+                          const showLabel = idx % 2 === 0 || idx === activitySeries.length - 1;
                           return (
                             <div
                               key={day.date}
@@ -944,17 +1013,17 @@ export const Admin = () => {
                                   width: '6px',
                                   height: `${userH}px`,
                                   borderRadius: '2px 2px 0 0',
-                                  backgroundColor: day.users > 0 ? 'var(--accent)' : 'var(--border)'
+                                  backgroundColor: day.users > 0 ? 'var(--primary)' : 'var(--border)'
                                 }} />
                                 <div style={{
                                   width: '6px',
                                   height: `${wsH}px`,
                                   borderRadius: '2px 2px 0 0',
-                                  backgroundColor: day.workspaces > 0 ? 'var(--success)' : 'var(--border)'
+                                  backgroundColor: day.workspaces > 0 ? 'var(--accent)' : 'var(--border)'
                                 }} />
                               </div>
-                              <span style={{ fontSize: '9.5px', color: 'var(--muted)', whiteSpace: 'nowrap' }}>
-                                {day.label.split(' ')[1]}
+                              <span style={{ fontSize: '12px', color: 'var(--text-muted)', whiteSpace: 'nowrap', minHeight: '16px' }}>
+                                {showLabel ? day.label.split(' ')[1] : ''}
                               </span>
                             </div>
                           );
@@ -964,14 +1033,15 @@ export const Admin = () => {
 
                     <div className="cs-card" style={{ padding: '20px', display: 'flex', flexDirection: 'column', gap: '12px' }}>
                       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                        <h2 style={{ margin: 0, fontSize: '15.5px', fontWeight: 600 }}>Active Workspaces Now ({liveRooms.length})</h2>
-                        <span style={{ fontSize: '12px', color: 'var(--muted)' }}>
+                        <h2 style={{ margin: 0, fontSize: '15px', fontWeight: 600 }}>Active workspaces ({liveRooms.length})</h2>
+                        <span className="cs-pill">
+                          <span style={{ width: '6px', height: '6px', borderRadius: '50%', backgroundColor: stats.liveOnlineUsers > 0 ? 'var(--success-dot)' : 'var(--text-disabled)' }} />
                           {stats.liveOnlineUsers} online
                         </span>
                       </div>
                       {liveRooms.length === 0 ? (
-                        <div style={{ padding: '22px 14px', borderRadius: '8px', backgroundColor: 'var(--bg)', border: '1px solid var(--border)', fontSize: '13px', color: 'var(--muted)', textAlign: 'center' }}>
-                          No collaborators connected to live WebSocket sessions right now.
+                        <div style={{ padding: '24px 14px', borderRadius: '6px', backgroundColor: 'var(--bg)', border: '1px solid var(--border)', fontSize: '13.5px', color: 'var(--text-muted)', textAlign: 'center' }}>
+                          No active WebSocket sessions right now.
                         </div>
                       ) : (
                         <div style={{ display: 'flex', flexDirection: 'column', gap: '8px', maxHeight: '190px', overflowY: 'auto' }}>
@@ -980,7 +1050,7 @@ export const Admin = () => {
                               key={lr.roomId}
                               style={{
                                 padding: '10px 12px',
-                                borderRadius: '8px',
+                                borderRadius: '6px',
                                 backgroundColor: 'var(--bg)',
                                 border: '1px solid var(--border)',
                                 display: 'flex',
@@ -991,13 +1061,13 @@ export const Admin = () => {
                             >
                               <div style={{ minWidth: 0 }}>
                                 <div style={{ display: 'flex', alignItems: 'center', gap: '7px' }}>
-                                  <span style={{ width: '7px', height: '7px', borderRadius: '50%', backgroundColor: 'var(--success)' }} />
+                                  <span style={{ width: '7px', height: '7px', borderRadius: '50%', backgroundColor: 'var(--success-dot)' }} />
                                   <span style={{ fontSize: '13.5px', fontWeight: 600 }}>{lr.name}</span>
-                                  <span style={{ fontSize: '11.5px', color: 'var(--success)' }}>
+                                  <span style={{ fontSize: '12px', color: 'var(--success-text)', fontWeight: 500 }}>
                                     {lr.activeUsersCount} online
                                   </span>
                                 </div>
-                                <div style={{ fontSize: '12px', color: 'var(--muted)', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                                <div style={{ fontSize: '12px', color: 'var(--text-muted)', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
                                   {lr.userNames.join(', ')}
                                 </div>
                               </div>
@@ -1006,7 +1076,8 @@ export const Admin = () => {
                                 className="cs-btn-secondary"
                                 style={{ height: '30px', padding: '0 10px', fontSize: '12px', flexShrink: 0 }}
                               >
-                                Open (admin view)
+                                <EyeIcon size={13} />
+                                <span>Open (admin view)</span>
                               </button>
                             </div>
                           ))}
@@ -1015,6 +1086,7 @@ export const Admin = () => {
                     </div>
                   </div>
                 </>
+                )
               )}
 
               {activeSection === 'users' && (
@@ -1027,7 +1099,7 @@ export const Admin = () => {
                     padding: '10px',
                     backgroundColor: 'var(--surface)',
                     border: '1px solid var(--border)',
-                    borderRadius: '10px'
+                    borderRadius: '8px'
                   }}>
                     <input
                       type="text"
@@ -1040,42 +1112,43 @@ export const Admin = () => {
                       className="cs-input"
                       style={{ flex: 1, minWidth: '220px', height: '36px', padding: '0 12px', fontSize: '13px' }}
                     />
-                    <select
-                      aria-label="Filter users"
+                    <CustomSelect
+                      ariaLabel="Filter users"
                       value={userFilter}
-                      onChange={(e) => {
-                        setUserFilter(e.target.value as typeof userFilter);
+                      onChange={(val) => {
+                        setUserFilter(val as typeof userFilter);
                         setUserPage(1);
                       }}
-                      className="cs-select"
-                      style={{ height: '36px', fontSize: '12.5px' }}
-                    >
-                      <option value="all">All statuses ({users.length})</option>
-                      <option value="active">Active ({users.filter(u => !u.isSuspended).length})</option>
-                      <option value="suspended">Suspended ({users.filter(u => u.isSuspended).length})</option>
-                      <option value="plus">Plus plan ({users.filter(u => u.plan === 'plus').length})</option>
-                      <option value="free">Free plan ({users.filter(u => u.plan !== 'plus').length})</option>
-                      <option value="admins">Admins ({users.filter(u => u.role === 'admin').length})</option>
-                      <option value="github">GitHub linked ({users.filter(u => Boolean(u.githubUsername)).length})</option>
-                    </select>
-                    <select
-                      aria-label="Sort users"
+                      options={[
+                        { value: 'all', label: `All statuses (${users.length})` },
+                        { value: 'active', label: `Active (${users.filter(u => !u.isSuspended).length})` },
+                        { value: 'suspended', label: `Suspended (${users.filter(u => u.isSuspended).length})` },
+                        { value: 'plus', label: `Plus plan (${users.filter(u => u.plan === 'plus').length})` },
+                        { value: 'free', label: `Free plan (${users.filter(u => u.plan !== 'plus').length})` },
+                        { value: 'admins', label: `Admins (${users.filter(u => u.role === 'admin').length})` },
+                        { value: 'github', label: `GitHub linked (${users.filter(u => Boolean(u.githubUsername)).length})` }
+                      ]}
+                      style={{ height: '36px', fontSize: '13px', minWidth: '175px' }}
+                    />
+                    <CustomSelect
+                      ariaLabel="Sort users"
                       value={userSort}
-                      onChange={(e) => setUserSort(e.target.value as typeof userSort)}
-                      className="cs-select"
-                      style={{ height: '36px', fontSize: '12.5px' }}
-                    >
-                      <option value="newest">Joined newest</option>
-                      <option value="active">Last active</option>
-                      <option value="workspaces">Most workspaces</option>
-                      <option value="storage">Most storage</option>
-                      <option value="name">Name (A–Z)</option>
-                    </select>
+                      onChange={(val) => setUserSort(val as typeof userSort)}
+                      options={[
+                        { value: 'newest', label: 'Joined newest' },
+                        { value: 'active', label: 'Last active' },
+                        { value: 'workspaces', label: 'Most workspaces' },
+                        { value: 'storage', label: 'Most storage' },
+                        { value: 'name', label: 'Name (A–Z)' }
+                      ]}
+                      menuAlign="right"
+                      style={{ height: '36px', fontSize: '13px', minWidth: '155px' }}
+                    />
                   </div>
 
                   {filteredUsers.length === 0 ? (
                     <div className="cs-card" style={{ padding: '40px 24px', textAlign: 'center', display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '12px' }}>
-                      <div style={{ fontSize: '14px', color: 'var(--muted)' }}>
+                      <div style={{ fontSize: '14px', color: 'var(--text-muted)' }}>
                         No users match your current search or filter.
                       </div>
                       <button
@@ -1119,23 +1192,23 @@ export const Admin = () => {
                               return (
                                 <tr key={u.id}>
                                   <td>
-                                    <div style={{ display: 'flex', alignItems: 'center', gap: '10px', minWidth: '220px' }}>
+                                    <div style={{ display: 'flex', alignItems: 'center', gap: '10px', minWidth: '210px' }}>
                                       <Avatar name={u.name} picture={u.picture} size={32} />
                                       <div style={{ minWidth: 0 }}>
                                         <div style={{ fontWeight: 600, color: 'var(--text)', display: 'flex', alignItems: 'center', gap: '6px' }}>
                                           <span>{u.name}</span>
                                           {u.githubUsername && (
-                                            <span style={{ fontSize: '11px', color: 'var(--muted)', fontFamily: 'monospace' }}>@{u.githubUsername}</span>
+                                            <span style={{ fontSize: '12px', color: 'var(--text-muted)', fontFamily: 'monospace' }}>@{u.githubUsername}</span>
                                           )}
                                         </div>
-                                        <div style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '12px', color: 'var(--muted)', marginTop: '2px' }}>
+                                        <div style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '12px', color: 'var(--text-muted)', marginTop: '2px' }}>
                                           <span style={{ fontFamily: 'monospace' }}>{unmasked || u.maskedEmail}</span>
                                           <button
                                             type="button"
                                             onClick={() => handleRevealEmail('user', u.id)}
                                             title={unmasked ? 'Hide email' : 'Reveal full email (recorded in audit log)'}
                                             className="cs-btn-ghost"
-                                            style={{ height: '20px', padding: '0 6px', fontSize: '11px', color: '#A5B4FC' }}
+                                            style={{ height: '22px', padding: '0 6px', fontSize: '12px', color: 'var(--accent)' }}
                                           >
                                             {revealingKey === revealKey ? '...' : unmasked ? 'Hide' : 'Reveal'}
                                           </button>
@@ -1145,45 +1218,31 @@ export const Admin = () => {
                                   </td>
                                   <td>
                                     <div style={{ display: 'flex', flexDirection: 'column', gap: '4px', alignItems: 'flex-start' }}>
-                                      {u.isSuspended ? (
-                                        <span style={{ fontSize: '11.5px', fontWeight: 600, color: 'var(--danger)', backgroundColor: 'var(--danger-soft)', padding: '2px 8px', borderRadius: '999px' }}>
-                                          Suspended
-                                        </span>
-                                      ) : (
-                                        <span style={{ fontSize: '11.5px', fontWeight: 600, color: 'var(--success)', backgroundColor: 'var(--success-soft)', padding: '2px 8px', borderRadius: '999px' }}>
-                                          Active
-                                        </span>
-                                      )}
+                                      <span className="cs-pill">
+                                        <span style={{ width: '6px', height: '6px', borderRadius: '50%', backgroundColor: u.isSuspended ? 'var(--danger-dot)' : 'var(--success-dot)' }} />
+                                        {u.isSuspended ? 'Suspended' : 'Active'}
+                                      </span>
                                       {u.isSuspended && u.suspensionReason && (
-                                        <span title={u.suspensionReason} style={{ fontSize: '11px', color: 'var(--muted)', maxWidth: '140px', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                                        <span title={u.suspensionReason} style={{ fontSize: '12px', color: 'var(--text-muted)', maxWidth: '140px', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
                                           {u.suspensionReason}
                                         </span>
                                       )}
                                     </div>
                                   </td>
                                   <td>
-                                    <span style={{
-                                      fontSize: '11.5px',
-                                      fontWeight: 600,
-                                      color: u.plan === 'plus' ? '#C7D2FE' : 'var(--muted)',
-                                      backgroundColor: u.plan === 'plus' ? 'var(--accent-soft)' : 'var(--bg)',
-                                      border: '1px solid var(--border)',
-                                      padding: '2px 8px',
-                                      borderRadius: '999px'
-                                    }}>
+                                    <span className="cs-pill">
+                                      <span style={{ width: '6px', height: '6px', borderRadius: '50%', backgroundColor: u.plan === 'plus' ? 'var(--accent)' : 'var(--text-disabled)' }} />
                                       {u.plan === 'plus' ? 'Plus' : 'Free'}
                                     </span>
                                   </td>
                                   <td>
-                                    <span style={{
-                                      fontSize: '11.5px',
-                                      fontWeight: 600,
-                                      color: u.isSuperAdmin ? '#FDE68A' : u.role === 'admin' ? '#C7D2FE' : 'var(--muted)',
-                                      backgroundColor: u.role === 'admin' ? 'var(--raised)' : 'transparent',
-                                      border: u.role === 'admin' ? '1px solid var(--border)' : '1px solid transparent',
-                                      padding: u.role === 'admin' ? '2px 8px' : '0',
-                                      borderRadius: '999px'
-                                    }}>
+                                    <span className="cs-pill">
+                                      <span style={{
+                                        width: '6px',
+                                        height: '6px',
+                                        borderRadius: '50%',
+                                        backgroundColor: u.isSuperAdmin ? 'var(--warning-dot)' : u.role === 'admin' ? 'var(--primary)' : 'var(--text-disabled)'
+                                      }} />
                                       {u.isSuperAdmin ? 'Owner' : u.role === 'admin' ? 'Admin' : 'Member'}
                                     </span>
                                   </td>
@@ -1192,23 +1251,26 @@ export const Admin = () => {
                                       {u.workspaceCount} / {u.plan === 'plus' ? 'Unlimited' : u.maxWorkspaces}
                                     </div>
                                     {u.plan !== 'plus' && (
-                                      <div style={{ fontSize: '11.5px', color: 'var(--muted)' }}>
-                                        Invites remaining: {invitesRemaining}
+                                      <div style={{ fontSize: '12px', color: 'var(--text-muted)' }}>
+                                        Invites left: {invitesRemaining}
                                       </div>
                                     )}
                                   </td>
                                   <td>
                                     {u.plan === 'plus' ? (
-                                      <span style={{ color: 'var(--muted)', fontSize: '12px' }}>—</span>
+                                      <span style={{ color: 'var(--text-muted)', fontSize: '12px' }}>—</span>
                                     ) : (
                                       <div style={{ display: 'inline-flex', alignItems: 'center', gap: '4px', backgroundColor: 'var(--bg)', border: '1px solid var(--border)', borderRadius: '6px', padding: '2px 4px' }}>
                                         <button
                                           disabled={busy || u.extraWorkspaceSlots <= 0}
                                           onClick={() => handleUpdateUser(u, { extraWorkspaceSlots: Math.max(0, u.extraWorkspaceSlots - 1) }, `Updated extra slots for ${u.name}`)}
                                           className="cs-btn-ghost"
-                                          style={{ width: '24px', height: '24px', padding: 0, fontSize: '14px' }}
+                                          aria-label="Decrease extra slots"
+                                          style={{ width: '24px', height: '24px', padding: 0 }}
                                         >
-                                          -
+                                          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round">
+                                            <line x1="5" y1="12" x2="19" y2="12" />
+                                          </svg>
                                         </button>
                                         <span style={{ fontSize: '12.5px', fontWeight: 600, minWidth: '22px', textAlign: 'center' }}>
                                           +{u.extraWorkspaceSlots}
@@ -1217,16 +1279,17 @@ export const Admin = () => {
                                           disabled={busy}
                                           onClick={() => handleUpdateUser(u, { extraWorkspaceSlots: u.extraWorkspaceSlots + 1 }, `Granted +1 extra slot to ${u.name}`)}
                                           className="cs-btn-ghost"
-                                          style={{ width: '24px', height: '24px', padding: 0, fontSize: '14px' }}
+                                          aria-label="Increase extra slots"
+                                          style={{ width: '24px', height: '24px', padding: 0 }}
                                         >
-                                          +
+                                          <PlusIcon size={13} />
                                         </button>
                                       </div>
                                     )}
                                   </td>
                                   <td>{formatBytes(u.storageBytes)}</td>
-                                  <td style={{ color: 'var(--muted)', whiteSpace: 'nowrap' }}>{formatRelativeTime(u.lastActiveAt)}</td>
-                                  <td style={{ color: 'var(--muted)', whiteSpace: 'nowrap' }}>{formatDateShort(u.createdAt)}</td>
+                                  <td style={{ color: 'var(--text-muted)', whiteSpace: 'nowrap' }}>{formatRelativeTime(u.lastActiveAt)}</td>
+                                  <td style={{ color: 'var(--text-muted)', whiteSpace: 'nowrap' }}>{formatDateShort(u.createdAt)}</td>
                                   <td style={{ textAlign: 'right' }}>
                                     <div style={{ position: 'relative', display: 'inline-block' }}>
                                       <button
@@ -1234,9 +1297,9 @@ export const Admin = () => {
                                         title={lockedTarget ? 'Owner / self actions locked' : 'User actions'}
                                         onClick={() => setOpenUserMenuId(prev => (prev === u.id ? null : u.id))}
                                         className="cs-btn-secondary"
-                                        style={{ width: '32px', height: '32px', padding: 0, fontSize: '16px' }}
+                                        style={{ width: '32px', height: '32px', padding: 0 }}
                                       >
-                                        ⋯
+                                        <MoreHorizontalIcon size={16} />
                                       </button>
                                       {openUserMenuId === u.id && (
                                         <div
@@ -1245,7 +1308,7 @@ export const Admin = () => {
                                             position: 'absolute',
                                             top: '36px',
                                             right: 0,
-                                            width: '196px',
+                                            width: '204px',
                                             padding: '6px',
                                             display: 'flex',
                                             flexDirection: 'column',
@@ -1273,9 +1336,10 @@ export const Admin = () => {
                                               });
                                             }}
                                             className="cs-nav-item"
-                                            style={{ width: '100%', padding: '8px 10px', fontSize: '12.5px', textAlign: 'left', color: u.plan === 'plus' ? 'var(--warning)' : '#A5B4FC' }}
+                                            style={{ width: '100%', padding: '8px 10px', fontSize: '12.5px', textAlign: 'left', display: 'flex', alignItems: 'center', gap: '8px' }}
                                           >
-                                            {u.plan === 'plus' ? 'Switch to Free plan' : 'Upgrade to Plus plan'}
+                                            <LayersIcon size={14} color="var(--text-muted)" />
+                                            <span>{u.plan === 'plus' ? 'Switch to Free plan' : 'Upgrade to Plus plan'}</span>
                                           </button>
                                           <button
                                             onClick={() => {
@@ -1297,10 +1361,12 @@ export const Admin = () => {
                                               });
                                             }}
                                             className="cs-nav-item"
-                                            style={{ width: '100%', padding: '8px 10px', fontSize: '12.5px', textAlign: 'left' }}
+                                            style={{ width: '100%', padding: '8px 10px', fontSize: '12.5px', textAlign: 'left', display: 'flex', alignItems: 'center', gap: '8px' }}
                                           >
-                                            {u.role === 'admin' ? 'Remove Admin role' : 'Make Admin'}
+                                            <ShieldIcon size={14} color="var(--text-muted)" />
+                                            <span>{u.role === 'admin' ? 'Remove Admin role' : 'Make Admin'}</span>
                                           </button>
+                                          <div style={{ height: '1px', backgroundColor: 'var(--border)', margin: '4px 0' }} />
                                           <button
                                             onClick={() => {
                                               setOpenUserMenuId(null);
@@ -1325,10 +1391,14 @@ export const Admin = () => {
                                               padding: '8px 10px',
                                               fontSize: '12.5px',
                                               textAlign: 'left',
-                                              color: u.isSuspended ? 'var(--success)' : 'var(--danger)'
+                                              display: 'flex',
+                                              alignItems: 'center',
+                                              gap: '8px',
+                                              color: u.isSuspended ? 'var(--success-text)' : 'var(--danger-text)'
                                             }}
                                           >
-                                            {u.isSuspended ? 'Restore user' : 'Suspend user'}
+                                            {u.isSuspended ? <UserCheckIcon size={14} color="var(--success-dot)" /> : <BanIcon size={14} color="var(--danger-dot)" />}
+                                            <span>{u.isSuspended ? 'Restore user' : 'Suspend user'}</span>
                                           </button>
                                         </div>
                                       )}
@@ -1341,7 +1411,7 @@ export const Admin = () => {
                         </table>
                       </div>
 
-                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: '12.5px', color: 'var(--muted)' }}>
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: '12.5px', color: 'var(--text-muted)' }}>
                         <span>
                           Showing {(safeUserPage - 1) * PAGE_SIZE + 1}–{Math.min(filteredUsers.length, safeUserPage * PAGE_SIZE)} of {filteredUsers.length} users
                         </span>
@@ -1379,7 +1449,7 @@ export const Admin = () => {
                     padding: '10px',
                     backgroundColor: 'var(--surface)',
                     border: '1px solid var(--border)',
-                    borderRadius: '10px'
+                    borderRadius: '8px'
                   }}>
                     <input
                       type="text"
@@ -1392,40 +1462,76 @@ export const Admin = () => {
                       className="cs-input"
                       style={{ flex: 1, minWidth: '220px', height: '36px', padding: '0 12px', fontSize: '13px' }}
                     />
-                    <select
-                      aria-label="Filter workspaces"
+                    <CustomSelect
+                      ariaLabel="Filter workspaces"
                       value={workspaceFilter}
-                      onChange={(e) => {
-                        setWorkspaceFilter(e.target.value as typeof workspaceFilter);
+                      onChange={(val) => {
+                        setWorkspaceFilter(val as typeof workspaceFilter);
                         setWorkspacePage(1);
                       }}
-                      className="cs-select"
-                      style={{ height: '36px', fontSize: '12.5px' }}
-                    >
-                      <option value="all">All workspaces ({workspaces.length})</option>
-                      <option value="live">Live now ({workspaces.filter(w => w.liveUsersCount > 0).length})</option>
-                      <option value="github">GitHub linked ({workspaces.filter(w => Boolean(w.githubRepo)).length})</option>
-                      <option value="public-edit">Link editable ({workspaces.filter(w => w.shareVisibility === 'signed-in' && w.shareRole === 'editor').length})</option>
-                      <option value="test-only">Demo / Test ({workspaces.filter(w => w.isTestLike).length})</option>
-                      <option value="hide-test">Hide Demo / Test</option>
-                    </select>
-                    <select
-                      aria-label="Sort workspaces"
+                      options={[
+                        { value: 'all', label: `All workspaces (${workspaces.length})` },
+                        { value: 'live', label: `Live now (${workspaces.filter(w => w.liveUsersCount > 0).length})` },
+                        { value: 'github', label: `GitHub linked (${workspaces.filter(w => Boolean(w.githubRepo)).length})` },
+                        { value: 'public-edit', label: `Link editable (${workspaces.filter(w => w.shareVisibility === 'signed-in' && w.shareRole === 'editor').length})` },
+                        { value: 'test-only', label: `Sample / Empty (${workspaces.filter(w => w.isTestLike).length})` },
+                        { value: 'hide-test', label: 'Hide Sample / Empty' }
+                      ]}
+                      style={{ height: '36px', fontSize: '13px', minWidth: '175px' }}
+                    />
+                    <CustomSelect
+                      ariaLabel="Sort workspaces"
                       value={workspaceSort}
-                      onChange={(e) => setWorkspaceSort(e.target.value as typeof workspaceSort)}
-                      className="cs-select"
-                      style={{ height: '36px', fontSize: '12.5px' }}
-                    >
-                      <option value="updated">Updated newest</option>
-                      <option value="storage">Largest size</option>
-                      <option value="files">Most files</option>
-                      <option value="name">Name (A–Z)</option>
-                    </select>
+                      onChange={(val) => setWorkspaceSort(val as typeof workspaceSort)}
+                      options={[
+                        { value: 'updated', label: 'Updated newest' },
+                        { value: 'storage', label: 'Largest size' },
+                        { value: 'files', label: 'Most files' },
+                        { value: 'name', label: 'Name (A–Z)' }
+                      ]}
+                      menuAlign="right"
+                      style={{ height: '36px', fontSize: '13px', minWidth: '155px' }}
+                    />
                   </div>
+
+                  {legacyPublicCount > 0 && (
+                    <div className="cs-callout-warning" style={{
+                      padding: '10px 14px',
+                      borderRadius: '8px',
+                      display: 'flex',
+                      flexWrap: 'wrap',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      gap: '12px',
+                      fontSize: '13px'
+                    }}>
+                      <div>
+                        <strong>{legacyPublicCount} {legacyPublicCount === 1 ? 'workspace still allows' : 'workspaces still allow'} signed-in link access</strong>{' '}
+                        <span style={{ opacity: 0.9 }}>
+                          from older share defaults. You can restrict them to Invited · View without deleting any data.
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => setPendingConfirm({
+                          type: 'bulk-lock-legacy',
+                          title: 'Restrict legacy signed-in links?',
+                          description: `Sets all ${legacyPublicCount} workspaces with "Anyone with link" access to "Invited · View".`,
+                          impactSummary: 'Owners can still invite collaborators or re-enable link access anytime in Share settings.',
+                          variant: 'warning',
+                          confirmLabel: `Restrict ${legacyPublicCount} workspaces`
+                        })}
+                        className="cs-btn-secondary"
+                        style={{ height: '32px', padding: '0 12px', fontSize: '12.5px', flexShrink: 0 }}
+                      >
+                        Restrict legacy links
+                      </button>
+                    </div>
+                  )}
 
                   {filteredWorkspaces.length === 0 ? (
                     <div className="cs-card" style={{ padding: '40px 24px', textAlign: 'center', display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '12px' }}>
-                      <div style={{ fontSize: '14px', color: 'var(--muted)' }}>
+                      <div style={{ fontSize: '14px', color: 'var(--text-muted)' }}>
                         No workspaces match your current search or filter.
                       </div>
                       <button
@@ -1464,43 +1570,48 @@ export const Admin = () => {
 
                               return (
                                 <tr key={ws.roomId}>
-                                  <td>
-                                    <div style={{ display: 'flex', flexDirection: 'column', gap: '4px', minWidth: '210px' }}>
-                                      <div style={{ display: 'flex', alignItems: 'center', gap: '7px', flexWrap: 'wrap' }}>
+                                  <td style={{ minWidth: '170px', maxWidth: '250px' }}>
+                                    <div style={{ display: 'flex', flexDirection: 'column', gap: '3px' }}>
+                                      <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
                                         <span style={{ fontWeight: 600, color: 'var(--text)' }}>{ws.name}</span>
-                                        <span style={{ fontSize: '11px', fontFamily: 'monospace', color: 'var(--muted)' }}>#{ws.shortId}</span>
+                                        <span style={{ fontSize: '12px', fontFamily: 'monospace', color: 'var(--text-muted)' }}>#{ws.shortId}</span>
                                         {ws.isTestLike && (
-                                          <span style={{ fontSize: '10.5px', fontWeight: 600, color: 'var(--warning)', backgroundColor: 'var(--warning-soft)', padding: '1px 6px', borderRadius: '999px' }}>
-                                            Demo/Test
+                                          <span className="cs-pill">
+                                            <span style={{ width: '6px', height: '6px', borderRadius: '50%', backgroundColor: 'var(--warning-dot)' }} />
+                                            Sample
                                           </span>
                                         )}
+                                        {ws.isArchived && (
+                                          <span className="cs-pill">Archived</span>
+                                        )}
                                         {ws.liveUsersCount > 0 && (
-                                          <span style={{ fontSize: '10.5px', fontWeight: 600, color: 'var(--success)', backgroundColor: 'var(--success-soft)', padding: '1px 6px', borderRadius: '999px' }}>
+                                          <span className="cs-pill">
+                                            <span style={{ width: '6px', height: '6px', borderRadius: '50%', backgroundColor: 'var(--success-dot)' }} />
                                             Live · {ws.liveUsersCount}
                                           </span>
                                         )}
                                       </div>
                                       {ws.githubRepo && (
-                                        <span style={{ fontSize: '11.5px', fontFamily: 'monospace', color: 'var(--muted)' }}>
+                                        <span style={{ fontSize: '12px', fontFamily: 'monospace', color: 'var(--text-muted)', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
                                           {ws.githubRepo} · {ws.githubBranch || 'main'}
                                         </span>
                                       )}
                                     </div>
                                   </td>
-                                  <td>
-                                    <div style={{ display: 'flex', alignItems: 'center', gap: '8px', minWidth: '180px' }}>
+                                  <td style={{ minWidth: '150px' }}>
+                                    <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
                                       <Avatar name={ws.ownerName} picture={ws.ownerPicture} size={24} />
-                                      <div>
-                                        <div style={{ fontSize: '13px', fontWeight: 500 }}>{ws.ownerName}</div>
-                                        <div style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '11.5px', color: 'var(--muted)' }}>
-                                          <span style={{ fontFamily: 'monospace' }}>{unmaskedOwner || ws.maskedOwnerEmail}</span>
+                                      <div style={{ minWidth: 0 }}>
+                                        <div style={{ fontSize: '13px', fontWeight: 500, whiteSpace: 'nowrap' }}>{ws.ownerName}</div>
+                                        <div style={{ display: 'flex', alignItems: 'center', gap: '5px', fontSize: '12px', color: 'var(--text-muted)' }}>
+                                          <span style={{ fontFamily: 'monospace', whiteSpace: 'nowrap' }}>{unmaskedOwner || ws.maskedOwnerEmail}</span>
                                           {ws.maskedOwnerEmail !== '—' && (
                                             <button
                                               type="button"
                                               onClick={() => handleRevealEmail('workspace', ws.roomId)}
                                               title={unmaskedOwner ? 'Hide owner email' : 'Reveal owner email (recorded in audit log)'}
                                               className="cs-btn-ghost"
-                                              style={{ height: '18px', padding: '0 5px', fontSize: '10.5px', color: '#A5B4FC' }}
+                                              style={{ height: '20px', padding: '0 5px', fontSize: '12px', color: 'var(--accent)' }}
                                             >
                                               {revealingKey === revealKey ? '...' : unmaskedOwner ? 'Hide' : 'Reveal'}
                                             </button>
@@ -1509,22 +1620,30 @@ export const Admin = () => {
                                       </div>
                                     </div>
                                   </td>
-                                  <td style={{ color: isLocked ? 'var(--muted)' : 'var(--text)', fontSize: '12.5px' }}>
-                                    {formatAccessDescription(ws.shareVisibility, ws.shareRole)}
+                                  <td style={{ whiteSpace: 'nowrap' }}>
+                                    <span className="cs-pill">
+                                      <span style={{
+                                        width: '6px',
+                                        height: '6px',
+                                        borderRadius: '50%',
+                                        backgroundColor: isLocked ? 'var(--text-disabled)' : ws.shareRole === 'editor' ? 'var(--accent)' : 'var(--success-dot)'
+                                      }} />
+                                      {formatAccessDescription(ws.shareVisibility, ws.shareRole)}
+                                    </span>
                                   </td>
-                                  <td>{ws.fileCount}</td>
+                                  <td style={{ whiteSpace: 'nowrap' }}>{ws.fileCount}</td>
                                   <td style={{ whiteSpace: 'nowrap' }}>{formatBytes(ws.totalBytes)}</td>
-                                  <td style={{ color: 'var(--muted)', whiteSpace: 'nowrap' }}>{formatRelativeTime(ws.updatedAt)}</td>
-                                  <td style={{ textAlign: 'right' }}>
+                                  <td style={{ color: 'var(--text-muted)', whiteSpace: 'nowrap' }}>{formatRelativeTime(ws.updatedAt)}</td>
+                                  <td style={{ textAlign: 'right', whiteSpace: 'nowrap' }}>
                                     <div style={{ position: 'relative', display: 'inline-block' }}>
                                       <button
                                         disabled={busy}
                                         title="Workspace actions"
                                         onClick={() => setOpenWsMenuId(prev => (prev === ws.roomId ? null : ws.roomId))}
                                         className="cs-btn-secondary"
-                                        style={{ width: '32px', height: '32px', padding: 0, fontSize: '16px' }}
+                                        style={{ width: '32px', height: '32px', padding: 0 }}
                                       >
-                                        ⋯
+                                        <MoreHorizontalIcon size={16} />
                                       </button>
                                       {openWsMenuId === ws.roomId && (
                                         <div
@@ -1533,7 +1652,7 @@ export const Admin = () => {
                                             position: 'absolute',
                                             top: '36px',
                                             right: 0,
-                                            width: '196px',
+                                            width: '204px',
                                             padding: '6px',
                                             display: 'flex',
                                             flexDirection: 'column',
@@ -1547,9 +1666,10 @@ export const Admin = () => {
                                               navigate(`/workspace/${ws.roomId}?adminView=1`);
                                             }}
                                             className="cs-nav-item"
-                                            style={{ width: '100%', padding: '8px 10px', fontSize: '12.5px', textAlign: 'left' }}
+                                            style={{ width: '100%', padding: '8px 10px', fontSize: '12.5px', textAlign: 'left', display: 'flex', alignItems: 'center', gap: '8px' }}
                                           >
-                                            Open (admin view)
+                                            <EyeIcon size={14} color="var(--text-muted)" />
+                                            <span>Open (admin view)</span>
                                           </button>
                                           <button
                                             onClick={() => {
@@ -1569,9 +1689,10 @@ export const Admin = () => {
                                               });
                                             }}
                                             className="cs-nav-item"
-                                            style={{ width: '100%', padding: '8px 10px', fontSize: '12.5px', textAlign: 'left' }}
+                                            style={{ width: '100%', padding: '8px 10px', fontSize: '12.5px', textAlign: 'left', display: 'flex', alignItems: 'center', gap: '8px' }}
                                           >
-                                            {isLocked ? 'Unlock viewer link' : 'Lock to invited viewers'}
+                                            {isLocked ? <UnlockIcon size={14} color="var(--text-muted)" /> : <LockIcon size={14} color="var(--text-muted)" />}
+                                            <span>{isLocked ? 'Unlock viewer link' : 'Lock to invited viewers'}</span>
                                           </button>
                                           <div style={{ height: '1px', backgroundColor: 'var(--border)', margin: '4px 0' }} />
                                           <button
@@ -1589,9 +1710,10 @@ export const Admin = () => {
                                               });
                                             }}
                                             className="cs-nav-item cs-btn-danger"
-                                            style={{ width: '100%', padding: '8px 10px', fontSize: '12.5px', textAlign: 'left', color: 'var(--danger)' }}
+                                            style={{ width: '100%', padding: '8px 10px', fontSize: '12.5px', textAlign: 'left', display: 'flex', alignItems: 'center', gap: '8px' }}
                                           >
-                                            Delete workspace
+                                            <TrashIcon size={14} color="var(--danger-dot)" />
+                                            <span>Delete workspace</span>
                                           </button>
                                         </div>
                                       )}
@@ -1604,7 +1726,7 @@ export const Admin = () => {
                         </table>
                       </div>
 
-                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: '12.5px', color: 'var(--muted)' }}>
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: '12.5px', color: 'var(--text-muted)' }}>
                         <span>
                           Showing {(safeWsPage - 1) * PAGE_SIZE + 1}–{Math.min(filteredWorkspaces.length, safeWsPage * PAGE_SIZE)} of {filteredWorkspaces.length} workspaces
                         </span>
@@ -1637,8 +1759,8 @@ export const Admin = () => {
                   <div className="cs-card" style={{ padding: '20px', display: 'flex', flexDirection: 'column', gap: '14px' }}>
                     <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
                       <div>
-                        <h2 style={{ margin: 0, fontSize: '16px', fontWeight: 600 }}>Global Announcement</h2>
-                        <p style={{ margin: '2px 0 0', fontSize: '12.5px', color: 'var(--muted)' }}>
+                        <h2 style={{ margin: 0, fontSize: '15px', fontWeight: 600 }}>Global announcement</h2>
+                        <p style={{ margin: '2px 0 0', fontSize: '12.5px', color: 'var(--text-muted)' }}>
                           Display a timed banner on the dashboard.
                         </p>
                       </div>
@@ -1653,7 +1775,7 @@ export const Admin = () => {
                             confirmLabel: 'Clear banner'
                           })}
                           className="cs-btn-ghost"
-                          style={{ height: '28px', padding: '0 10px', fontSize: '12px' }}
+                          style={{ height: '30px', padding: '0 10px', fontSize: '12px' }}
                         >
                           Clear active
                         </button>
@@ -1661,9 +1783,9 @@ export const Admin = () => {
                     </div>
 
                     <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
-                      <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '12px', color: 'var(--muted)' }}>
+                      <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '12px', color: 'var(--text-secondary)' }}>
                         <span>Message</span>
-                        <span>{draftSettings.announcementText.length} / 280</span>
+                        <span style={{ color: 'var(--text-muted)' }}>{draftSettings.announcementText.length} / 280</span>
                       </div>
                       <input
                         type="text"
@@ -1678,57 +1800,58 @@ export const Admin = () => {
 
                     <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: '8px' }}>
                       <div style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>
-                        <label style={{ fontSize: '11.5px', color: 'var(--muted)' }}>Color</label>
-                        <select
-                          aria-label="Banner color"
+                        <label style={{ fontSize: '12px', fontWeight: 500, color: 'var(--text-secondary)' }}>Color</label>
+                        <CustomSelect
+                          ariaLabel="Banner color"
                           value={draftSettings.announcementType}
-                          onChange={(e) => setDraftSettings(prev => ({ ...prev, announcementType: e.target.value as AnnouncementStyle }))}
-                          className="cs-select"
+                          onChange={(val) => setDraftSettings(prev => ({ ...prev, announcementType: val as AnnouncementStyle }))}
+                          options={[
+                            { value: 'neutral', label: 'Neutral' },
+                            { value: 'green', label: 'Green' },
+                            { value: 'amber', label: 'Amber' },
+                            { value: 'red', label: 'Red' }
+                          ]}
                           style={{ height: '34px', fontSize: '12.5px' }}
-                        >
-                          <option value="neutral">Neutral</option>
-                          <option value="green">Green</option>
-                          <option value="amber">Amber</option>
-                          <option value="red">Red</option>
-                        </select>
+                        />
                       </div>
                       <div style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>
-                        <label style={{ fontSize: '11.5px', color: 'var(--muted)' }}>Audience</label>
-                        <select
-                          aria-label="Banner audience"
+                        <label style={{ fontSize: '12px', fontWeight: 500, color: 'var(--text-secondary)' }}>Audience</label>
+                        <CustomSelect
+                          ariaLabel="Banner audience"
                           value={draftSettings.announcementAudience}
-                          onChange={(e) => setDraftSettings(prev => ({ ...prev, announcementAudience: e.target.value as AnnouncementAudience }))}
-                          className="cs-select"
+                          onChange={(val) => setDraftSettings(prev => ({ ...prev, announcementAudience: val as AnnouncementAudience }))}
+                          options={[
+                            { value: 'all', label: 'All users' },
+                            { value: 'free', label: 'Free plan only' },
+                            { value: 'admins', label: 'Admins only' }
+                          ]}
                           style={{ height: '34px', fontSize: '12.5px' }}
-                        >
-                          <option value="all">All users</option>
-                          <option value="free">Free plan only</option>
-                          <option value="admins">Admins only</option>
-                        </select>
+                        />
                       </div>
                       <div style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>
-                        <label style={{ fontSize: '11.5px', color: 'var(--muted)' }}>Duration</label>
-                        <select
-                          aria-label="Banner duration"
+                        <label style={{ fontSize: '12px', fontWeight: 500, color: 'var(--text-secondary)' }}>Duration</label>
+                        <CustomSelect
+                          ariaLabel="Banner duration"
                           value={expiryDuration}
-                          onChange={(e) => setExpiryDuration(e.target.value as typeof expiryDuration)}
-                          className="cs-select"
+                          onChange={(val) => setExpiryDuration(val as typeof expiryDuration)}
+                          options={[
+                            { value: 'never', label: 'Until cleared' },
+                            { value: '2h', label: '2 hours' },
+                            { value: '24h', label: '24 hours' },
+                            { value: '7d', label: '7 days' }
+                          ]}
+                          menuAlign="right"
                           style={{ height: '34px', fontSize: '12.5px' }}
-                        >
-                          <option value="never">Until cleared</option>
-                          <option value="2h">2 hours</option>
-                          <option value="24h">24 hours</option>
-                          <option value="7d">7 days</option>
-                        </select>
+                        />
                       </div>
                     </div>
 
                     <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
-                      <span style={{ fontSize: '11.5px', color: 'var(--muted)' }}>Live preview</span>
+                      <span style={{ fontSize: '12px', fontWeight: 500, color: 'var(--text-secondary)' }}>Live preview</span>
                       <div style={{
                         padding: '9px 14px',
                         borderRadius: '6px',
-                        border: '1px solid var(--border)',
+                        border: `1px solid ${previewAnnouncementStyle.border}`,
                         backgroundColor: previewAnnouncementStyle.bg,
                         color: previewAnnouncementStyle.color,
                         fontSize: '12.5px',
@@ -1740,7 +1863,7 @@ export const Admin = () => {
                     </div>
 
                     <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '10px' }}>
-                      <span style={{ fontSize: '12px', color: announcementDirty ? 'var(--warning)' : 'var(--muted)' }}>
+                      <span style={{ fontSize: '12px', color: announcementDirty ? 'var(--warning-text)' : 'var(--text-muted)' }}>
                         {announcementDirty ? 'Unsaved banner changes' : 'No unsaved changes'}
                       </span>
                       <button
@@ -1762,13 +1885,14 @@ export const Admin = () => {
                   <div className="cs-card" style={{ padding: '20px', display: 'flex', flexDirection: 'column', gap: '16px' }}>
                     <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
                       <div>
-                        <h2 style={{ margin: 0, fontSize: '16px', fontWeight: 600 }}>Access & Safety Controls</h2>
-                        <p style={{ margin: '2px 0 0', fontSize: '12.5px', color: 'var(--muted)' }}>
+                        <h2 style={{ margin: 0, fontSize: '15px', fontWeight: 600 }}>Access and safety controls</h2>
+                        <p style={{ margin: '2px 0 0', fontSize: '12.5px', color: 'var(--text-muted)' }}>
                           Control signups, workspace creation, and plan quotas.
                         </p>
                       </div>
                       {controlsDirty && (
-                        <span style={{ fontSize: '11.5px', fontWeight: 600, color: 'var(--warning)', backgroundColor: 'var(--warning-soft)', padding: '2px 8px', borderRadius: '999px' }}>
+                        <span className="cs-pill">
+                          <span style={{ width: '6px', height: '6px', borderRadius: '50%', backgroundColor: 'var(--warning-dot)' }} />
                           Unsaved changes
                         </span>
                       )}
@@ -1777,7 +1901,7 @@ export const Admin = () => {
                     <label style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '12px', cursor: 'pointer' }}>
                       <div>
                         <div style={{ fontSize: '13.5px', fontWeight: 500 }}>Pause new signups</div>
-                        <div style={{ fontSize: '12px', color: 'var(--muted)' }}>Block new accounts while keeping existing users active.</div>
+                        <div style={{ fontSize: '12px', color: 'var(--text-muted)' }}>Block new accounts while keeping existing users active.</div>
                       </div>
                       <input
                         type="checkbox"
@@ -1790,7 +1914,7 @@ export const Admin = () => {
                     <label style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '12px', cursor: 'pointer' }}>
                       <div>
                         <div style={{ fontSize: '13.5px', fontWeight: 500 }}>Pause workspace creation</div>
-                        <div style={{ fontSize: '12px', color: 'var(--muted)' }}>Temporarily prevent non-admin users from creating workspaces.</div>
+                        <div style={{ fontSize: '12px', color: 'var(--text-muted)' }}>Temporarily prevent non-admin users from creating workspaces.</div>
                       </div>
                       <input
                         type="checkbox"
@@ -1800,18 +1924,22 @@ export const Admin = () => {
                       />
                     </label>
 
-                    <label style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '12px', cursor: 'pointer' }}>
-                      <div>
-                        <div style={{ fontSize: '13.5px', fontWeight: 500, color: 'var(--warning)' }}>Maintenance mode</div>
-                        <div style={{ fontSize: '12px', color: 'var(--muted)' }}>Lock dashboard and editor access for all non-admin users.</div>
-                      </div>
-                      <input
-                        type="checkbox"
-                        className="cs-switch"
-                        checked={draftSettings.maintenanceMode}
-                        onChange={(e) => setDraftSettings(prev => ({ ...prev, maintenanceMode: e.target.checked }))}
-                      />
-                    </label>
+                    <div className="cs-callout-danger" style={{ borderRadius: '6px', padding: '12px 14px' }}>
+                      <label style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '12px', cursor: 'pointer' }}>
+                        <div>
+                          <div style={{ fontSize: '13.5px', fontWeight: 600, color: 'var(--danger-text)' }}>Maintenance mode</div>
+                          <div style={{ fontSize: '12px', color: 'var(--danger-text)', opacity: 0.9 }}>
+                            Lock dashboard and editor access for all non-admin users.
+                          </div>
+                        </div>
+                        <input
+                          type="checkbox"
+                          className="cs-switch"
+                          checked={draftSettings.maintenanceMode}
+                          onChange={(e) => setDraftSettings(prev => ({ ...prev, maintenanceMode: e.target.checked }))}
+                        />
+                      </label>
+                    </div>
 
                     <div style={{ borderTop: '1px solid var(--border)', paddingTop: '14px', display: 'grid', gridTemplateColumns: 'repeat(2, 1fr)', gap: '10px' }}>
                       {[
@@ -1821,7 +1949,7 @@ export const Admin = () => {
                         { key: 'plusTotalStorageMb', label: 'Plus total storage (MB)', min: 5, max: 5000 }
                       ].map((field) => (
                         <div key={field.key} style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>
-                          <label style={{ fontSize: '11.5px', color: 'var(--muted)' }}>{field.label}</label>
+                          <label style={{ fontSize: '12px', fontWeight: 500, color: 'var(--text-secondary)' }}>{field.label}</label>
                           <input
                             type="number"
                             min={field.min}
@@ -1877,7 +2005,7 @@ export const Admin = () => {
 
                   {savedSettings.announcementHistory.length > 0 && (
                     <div className="cs-card" style={{ padding: '20px', gridColumn: '1 / -1', display: 'flex', flexDirection: 'column', gap: '10px' }}>
-                      <h2 style={{ margin: 0, fontSize: '15.5px', fontWeight: 600 }}>Announcement History</h2>
+                      <h2 style={{ margin: 0, fontSize: '15px', fontWeight: 600 }}>Announcement history</h2>
                       <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
                         {savedSettings.announcementHistory.map((item, idx) => {
                           const st = getAnnouncementStyleTokens(item.style);
@@ -1898,12 +2026,13 @@ export const Admin = () => {
                               }}
                             >
                               <div style={{ display: 'flex', alignItems: 'center', gap: '8px', minWidth: 0 }}>
-                                <span style={{ padding: '1px 7px', borderRadius: '999px', fontSize: '11px', fontWeight: 600, backgroundColor: st.bg, color: st.color }}>
+                                <span className="cs-pill">
+                                  <span style={{ width: '6px', height: '6px', borderRadius: '50%', backgroundColor: st.dot }} />
                                   {st.label}
                                 </span>
                                 <span style={{ color: 'var(--text)' }}>{item.text}</span>
                               </div>
-                              <span style={{ fontSize: '11.5px', color: 'var(--muted)' }}>
+                              <span style={{ fontSize: '12px', color: 'var(--text-muted)' }}>
                                 {item.authorName} · {formatDateTime(item.createdAt)}
                               </span>
                             </div>
@@ -1925,7 +2054,7 @@ export const Admin = () => {
                     padding: '10px',
                     backgroundColor: 'var(--surface)',
                     border: '1px solid var(--border)',
-                    borderRadius: '10px'
+                    borderRadius: '8px'
                   }}>
                     <input
                       type="text"
@@ -1938,35 +2067,43 @@ export const Admin = () => {
                       className="cs-input"
                       style={{ flex: 1, minWidth: '220px', height: '36px', padding: '0 12px', fontSize: '13px' }}
                     />
-                    <select
-                      aria-label="Filter audit actions"
+                    <CustomSelect
+                      ariaLabel="Filter audit actions"
                       value={auditActionFilter}
-                      onChange={(e) => {
-                        setAuditActionFilter(e.target.value);
+                      onChange={(val) => {
+                        setAuditActionFilter(val);
                         setAuditPage(1);
                       }}
-                      className="cs-select"
-                      style={{ height: '36px', fontSize: '12.5px' }}
-                    >
-                      <option value="all">All events</option>
-                      <option value="reveal_email">Email reveals</option>
-                      <option value="admin_inspect_workspace">Admin view sessions</option>
-                      <option value="suspend_user">User suspensions</option>
-                      <option value="restore_user">User restores</option>
-                      <option value="change_plan">Plan changes</option>
-                      <option value="change_role">Role changes</option>
-                      <option value="update_slots">Extra slots changes</option>
-                      <option value="delete_workspace">Workspace deletions</option>
-                      <option value="update_settings">Settings updates</option>
-                      <option value="update_announcement">Announcements</option>
-                    </select>
+                      options={[
+                        { value: 'all', label: 'All events' },
+                        { value: 'user_sign_in', label: 'User sign-ins' },
+                        { value: 'workspace_create', label: 'Workspace creates' },
+                        { value: 'workspace_import_github', label: 'GitHub imports' },
+                        { value: 'workspace_import_zip', label: 'ZIP imports' },
+                        { value: 'workspace_sample', label: 'Sample workspaces' },
+                        { value: 'share_link_reset', label: 'Invite link resets' },
+                        { value: 'bulk_lock_workspaces', label: 'Bulk link restrictions' },
+                        { value: 'reveal_email', label: 'Email reveals' },
+                        { value: 'admin_inspect_workspace', label: 'Admin view sessions' },
+                        { value: 'suspend_user', label: 'User suspensions' },
+                        { value: 'restore_user', label: 'User restores' },
+                        { value: 'change_plan', label: 'Plan changes' },
+                        { value: 'change_role', label: 'Role changes' },
+                        { value: 'update_slots', label: 'Extra slots changes' },
+                        { value: 'delete_workspace', label: 'Workspace deletions' },
+                        { value: 'update_settings', label: 'Settings updates' },
+                        { value: 'update_announcement', label: 'Announcements' }
+                      ]}
+                      menuAlign="right"
+                      style={{ height: '36px', fontSize: '13px', minWidth: '185px' }}
+                    />
                   </div>
 
                   {isLoadingAudit ? (
                     <div className="cs-skeleton" style={{ height: '220px', width: '100%' }} />
                   ) : auditLogs.length === 0 ? (
                     <div className="cs-card" style={{ padding: '40px 24px', textAlign: 'center', display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '12px' }}>
-                      <div style={{ fontSize: '14px', color: 'var(--muted)' }}>
+                      <div style={{ fontSize: '14px', color: 'var(--text-muted)' }}>
                         No audit events recorded matching your filter.
                       </div>
                       {(auditSearch || auditActionFilter !== 'all') && (
@@ -1997,35 +2134,39 @@ export const Admin = () => {
                             </tr>
                           </thead>
                           <tbody>
-                            {auditLogs.map((log) => (
-                              <tr key={log.id}>
-                                <td style={{ color: 'var(--muted)', whiteSpace: 'nowrap' }}>{formatDateTime(log.createdAt)}</td>
-                                <td>
-                                  <div style={{ fontWeight: 500 }}>{log.actorName}</div>
-                                  <div style={{ fontSize: '11.5px', color: 'var(--muted)', fontFamily: 'monospace' }}>{log.actorEmail}</div>
-                                </td>
-                                <td>
-                                  <span style={{
-                                    fontSize: '11.5px',
-                                    fontWeight: 600,
-                                    color: log.action === 'delete_workspace' || log.action === 'suspend_user' ? 'var(--danger)' : '#C7D2FE',
-                                    backgroundColor: log.action === 'delete_workspace' || log.action === 'suspend_user' ? 'var(--danger-soft)' : 'var(--accent-soft)',
-                                    padding: '2px 8px',
-                                    borderRadius: '999px',
-                                    whiteSpace: 'nowrap'
-                                  }}>
-                                    {formatAuditActionLabel(log.action)}
-                                  </span>
-                                </td>
-                                <td style={{ fontWeight: 500 }}>{log.targetLabel || log.targetId}</td>
-                                <td style={{ color: 'var(--muted)' }}>{log.details || '—'}</td>
-                              </tr>
-                            ))}
+                            {auditLogs.map((log) => {
+                              const dotColor =
+                                log.action === 'delete_workspace' || log.action === 'suspend_user'
+                                  ? 'var(--danger-dot)'
+                                  : log.action === 'lock_workspace'
+                                    ? 'var(--warning-dot)'
+                                    : log.action === 'restore_user' || log.action === 'unlock_workspace'
+                                      ? 'var(--success-dot)'
+                                      : 'var(--primary)';
+
+                              return (
+                                <tr key={log.id}>
+                                  <td style={{ color: 'var(--text-muted)', whiteSpace: 'nowrap' }}>{formatDateTime(log.createdAt)}</td>
+                                  <td>
+                                    <div style={{ fontWeight: 500 }}>{log.actorName}</div>
+                                    <div style={{ fontSize: '12px', color: 'var(--text-muted)', fontFamily: 'monospace' }}>{log.actorEmail}</div>
+                                  </td>
+                                  <td>
+                                    <span className="cs-pill">
+                                      <span style={{ width: '6px', height: '6px', borderRadius: '50%', backgroundColor: dotColor }} />
+                                      {formatAuditActionLabel(log.action)}
+                                    </span>
+                                  </td>
+                                  <td style={{ fontWeight: 500 }}>{log.targetLabel || log.targetId}</td>
+                                  <td style={{ color: 'var(--text-secondary)' }}>{log.details || '—'}</td>
+                                </tr>
+                              );
+                            })}
                           </tbody>
                         </table>
                       </div>
 
-                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: '12.5px', color: 'var(--muted)' }}>
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: '12.5px', color: 'var(--text-muted)' }}>
                         <span>
                           Showing {(auditPage - 1) * PAGE_SIZE + 1}–{Math.min(auditTotal, auditPage * PAGE_SIZE)} of {auditTotal} events
                         </span>

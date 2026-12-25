@@ -1,17 +1,68 @@
 import { useState, useEffect, useRef, useCallback } from 'react';
-import { useParams, useNavigate, useSearchParams } from 'react-router-dom';
+import { useParams, useNavigate, useSearchParams, useLocation } from 'react-router-dom';
 import { GoogleLogin } from '@react-oauth/google';
 import JSZip from 'jszip';
 import { Navbar } from '../components/Navbar';
+import type { SwitcherWorkspaceItem } from '../components/Navbar';
 import { Sidebar } from '../components/Sidebar';
 import type { FileItem, EditorSettings, GitStatusData } from '../components/Sidebar';
+import { formatBytes } from '../utils/format';
 import { Editor } from '../components/Editor';
 import { ConfirmModal } from '../components/ConfirmModal';
 import { OnboardingTour } from '../components/OnboardingTour';
 import type { TourStep } from '../components/OnboardingTour';
 import { useToast } from '../components/Toast';
 import { useAuth } from '../context/AuthContext';
+import { useTheme } from '../context/ThemeContext';
 import { useVoiceChat } from '../hooks/useVoiceChat';
+import {
+  FileIcon,
+  FolderIcon,
+  SearchIcon,
+  GitBranchIcon,
+  SettingsIcon,
+  MicIcon,
+  DownloadIcon,
+  KeyboardIcon,
+  CompassIcon,
+  WrapTextIcon,
+  PanelLeftIcon,
+  CloseIcon,
+  EyeIcon,
+  CodeIcon,
+  ArrowLeftIcon,
+  ArrowRightIcon,
+  ChevronDownIcon
+} from '../components/Icons';
+
+const BINARY_PREVIEW_EXTS = new Set([
+  'png', 'jpg', 'jpeg', 'gif', 'webp', 'ico', 'bmp', 'avif', 'heic', 'heif', 'tif', 'tiff',
+  'pdf', 'doc', 'docx', 'xls', 'xlsx', 'xlsm', 'ppt', 'pptx',
+  'zip', 'tar', 'gz', 'rar', '7z', 'exe', 'dll', 'so', 'dylib', 'wasm', 'pyc', 'pyo', 'class', 'jar',
+  'sqlite', 'sqlite3', 'db', 'bin', 'dat', 'woff', 'woff2', 'ttf', 'eot', 'otf', 'mp4', 'mp3', 'wav', 'avi', 'mov'
+]);
+
+const isBinaryFile = (file: FileItem | null) => {
+  if (!file || file.type === 'folder') return false;
+  const ext = file.name.split('.').pop()?.toLowerCase() || '';
+  if (BINARY_PREVIEW_EXTS.has(ext)) return true;
+  return (file.content || '').includes('\u0000');
+};
+
+const pickEntryFile = (files: FileItem[]) => {
+  const candidates = files.filter((f) => f.type !== 'folder' && !isBinaryFile(f));
+  if (candidates.length === 0) return files.find((f) => f.type !== 'folder');
+  const preferredOrder = ['readme.md', 'src/app.tsx', 'src/app.jsx', 'src/main.tsx', 'src/main.jsx', 'index.html', 'main.py', 'app.py', 'index.js', 'index.ts'];
+  for (const target of preferredOrder) {
+    const found = candidates.find((f) => f.name.toLowerCase() === target);
+    if (found) return found;
+  }
+  const nonConfig = candidates.find((f) => {
+    const base = (f.name.split('/').pop() || f.name).toLowerCase();
+    return !base.startsWith('.') && base !== 'package-lock.json' && base !== 'package.json' && !base.endsWith('.config.js') && !base.endsWith('.config.ts');
+  });
+  return nonConfig || candidates[0];
+};
 
 export interface ActiveUser {
   id: string;
@@ -38,7 +89,7 @@ const getLanguageLabel = (file: FileItem | null) => {
   if (ext === 'ts' || file.language === 'typescript') return 'TypeScript';
   if (ext === 'js' || file.language === 'javascript') return 'JavaScript';
   if (ext === 'py' || file.language === 'python') return 'Python';
-  if (ext === 'css' || ext === 'scss' || file.language === 'css') return 'CSS';
+  if (ext === 'css' || file.language === 'css') return 'CSS';
   if (ext === 'html' || ext === 'htm' || file.language === 'html') return 'HTML';
   if (ext === 'json' || file.language === 'json') return 'JSON';
   if (ext === 'md' || file.language === 'markdown') return 'Markdown';
@@ -66,7 +117,7 @@ const renderMarkdownLines = (text: string) => {
     if (!line.trim()) {
       return <div key={idx} style={{ height: '10px' }} />;
     }
-    return <p key={idx} style={{ margin: '4px 0', color: 'var(--muted)', lineHeight: 1.65, whiteSpace: 'pre-wrap', wordBreak: 'break-word' }}>{line}</p>;
+    return <p key={idx} style={{ margin: '4px 0', color: 'var(--text-secondary)', lineHeight: 1.65, whiteSpace: 'pre-wrap', wordBreak: 'break-word' }}>{line}</p>;
   });
 };
 
@@ -93,15 +144,37 @@ const ROOM_TOUR_STEPS: TourStep[] = [
   }
 ];
 
+const getSwitcherLangColor = (lang?: string) => {
+  switch (lang) {
+    case 'javascript':
+    case 'javascriptreact': return '#CA8A04';
+    case 'typescript':
+    case 'typescriptreact': return '#0284C7';
+    case 'python': return '#2563EB';
+    case 'html': return '#EA580C';
+    case 'css': return '#0D9488';
+    case 'json': return '#16A34A';
+    default: return '#71717A';
+  }
+};
+
 export const Room = () => {
   const { roomId } = useParams<{ roomId: string }>();
   const [searchParams] = useSearchParams();
+  const location = useLocation();
+  const locationState = (location.state as { roomName?: string; shareCode?: string } | null) || null;
   const navigate = useNavigate();
   const { user, token, isAuthLoading, loginWithGoogle, logout } = useAuth();
+  const { resolvedTheme } = useTheme();
   const { showToast } = useToast();
 
   const [files, setFiles] = useState<FileItem[]>([]);
-  const [roomTitle, setRoomTitle] = useState<string>('Workspace');
+  const [roomTitle, setRoomTitle] = useState<string>(locationState?.roomName || 'Workspace');
+  const [shareCode, setShareCode] = useState<string>(locationState?.shareCode || '');
+  const [switcherWorkspaces, setSwitcherWorkspaces] = useState<SwitcherWorkspaceItem[]>([]);
+  const [planLabel, setPlanLabel] = useState<string>('');
+  const [storageSummary, setStorageSummary] = useState<string>('');
+  const [storageWarningPercent, setStorageWarningPercent] = useState<number | null>(null);
   const [ownerName, setOwnerName] = useState<string>('');
   const [githubRepo, setGithubRepo] = useState<string>('');
   const [githubBranch, setGithubBranch] = useState<string>('');
@@ -145,6 +218,7 @@ export const Room = () => {
   const [showShortcutsModal, setShowShortcutsModal] = useState<boolean>(false);
   const [showRoomTour, setShowRoomTour] = useState<boolean>(false);
   const [markdownPreview, setMarkdownPreview] = useState<boolean>(false);
+  const [showTabsMenu, setShowTabsMenu] = useState<boolean>(false);
   const [tabContextMenu, setTabContextMenu] = useState<{ x: number; y: number; fileId: string } | null>(null);
 
   const [activeUsers, setActiveUsers] = useState<ActiveUser[]>([]);
@@ -158,10 +232,21 @@ export const Room = () => {
   const [editorSettings, setEditorSettings] = useState<EditorSettings>(() => {
     try {
       const saved = localStorage.getItem('cosync_editor_settings');
-      if (saved) return { tabSize: 2, theme: 'obsidian', ...JSON.parse(saved) };
+      if (saved) {
+        const parsed = JSON.parse(saved);
+        return {
+          fontSize: 14,
+          tabSize: 2,
+          wordWrap: false,
+          lineNumbers: true,
+          ...parsed,
+          theme: parsed.themeVersion === 3 ? (parsed.theme || 'auto') : 'auto',
+          themeVersion: 3
+        };
+      }
     } catch {
     }
-    return { fontSize: 14, tabSize: 2, wordWrap: false, lineNumbers: true, theme: 'obsidian' };
+    return { fontSize: 14, tabSize: 2, wordWrap: false, lineNumbers: true, theme: 'auto', themeVersion: 3 };
   });
 
   const socketRef = useRef<WebSocket | null>(null);
@@ -208,8 +293,9 @@ export const Room = () => {
   }, []);
 
   const handleChangeEditorSettings = (next: EditorSettings) => {
-    setEditorSettings(next);
-    localStorage.setItem('cosync_editor_settings', JSON.stringify(next));
+    const payload: EditorSettings = { ...next, themeVersion: 3 };
+    setEditorSettings(payload);
+    localStorage.setItem('cosync_editor_settings', JSON.stringify(payload));
   };
 
   const handleConnectGithub = () => {
@@ -268,6 +354,15 @@ export const Room = () => {
   const adminInspectFlag = searchParams.get('adminView') === '1';
 
   useEffect(() => {
+    if (locationState?.roomName) {
+      setRoomTitle(locationState.roomName);
+    }
+    if (locationState?.shareCode) {
+      setShareCode(locationState.shareCode);
+    }
+  }, [roomId, locationState?.roomName, locationState?.shareCode]);
+
+  useEffect(() => {
     if (isAuthLoading) return;
     if (!hasUser || !token) {
       setIsLoading(false);
@@ -283,13 +378,16 @@ export const Room = () => {
     const fetchRoomData = async () => {
       try {
         const querySuffix = adminInspectFlag ? '?adminView=1' : '';
-        const [response, ghStatusRes] = await Promise.all([
+        const [response, ghStatusRes, roomsRes] = await Promise.all([
           fetch(`${API_URL}/api/room/${roomId}${querySuffix}`, {
             headers: {
               Authorization: `Bearer ${token}`
             }
           }),
           fetch(`${API_URL}/api/github/status`, {
+            headers: { Authorization: `Bearer ${token}` }
+          }).catch(() => null),
+          fetch(`${API_URL}/api/rooms`, {
             headers: { Authorization: `Bearer ${token}` }
           }).catch(() => null)
         ]);
@@ -299,6 +397,32 @@ export const Room = () => {
             setGithubConnected(Boolean(ghData.connected && !ghData.needsReconnect));
             setGitAuthExpired(Boolean(ghData.needsReconnect));
             setGithubUsername(ghData.githubUsername || '');
+          }
+        }
+        if (roomsRes && roomsRes.ok) {
+          const roomsData = await roomsRes.json().catch(() => null);
+          if (roomsData && Array.isArray(roomsData.rooms)) {
+            const list: SwitcherWorkspaceItem[] = roomsData.rooms
+              .filter((r: { isArchived?: boolean }) => !r.isArchived)
+              .map((r: { roomId: string; name: string; shareCode?: string; languageStats?: Array<{ language: string }>; languages?: string[]; updatedAt?: string }) => {
+                const topLang = r.languageStats?.[0]?.language || r.languages?.[0];
+                return {
+                  roomId: r.roomId,
+                  name: r.name,
+                  shareCode: r.shareCode,
+                  languageColor: getSwitcherLangColor(topLang),
+                  updatedAt: r.updatedAt
+                };
+              });
+            setSwitcherWorkspaces(list);
+            const isPlus = Boolean(roomsData.isAdmin || roomsData.isPlus || roomsData.plan === 'plus');
+            setPlanLabel(isPlus ? 'Plus' : 'Free');
+            const usedBytes = Number(roomsData.totalStorageBytes || 0);
+            const limitMb = isPlus ? Number(roomsData.plusTotalStorageMb || 50) : Number(roomsData.freeTotalStorageMb || 10);
+            const limitBytes = Math.max(1024 * 1024, Number(roomsData.totalStorageLimitBytes || limitMb * 1024 * 1024));
+            setStorageSummary(`${formatBytes(usedBytes)} / ${Math.round(limitBytes / (1024 * 1024))} MB`);
+            const pct = Math.floor((usedBytes / limitBytes) * 100);
+            setStorageWarningPercent(pct > 70 ? pct : null);
           }
         }
         if (response.status === 401) {
@@ -311,14 +435,15 @@ export const Room = () => {
         }
         setRoomError('');
         setRoomTitle(data.name || 'Workspace');
+        setShareCode(data.shareCode || data.roomId || '');
         setOwnerName(data.ownerName || '');
         setGithubRepo(data.githubRepo || '');
         setGithubBranch(data.githubBranch || '');
         setIsOwner(Boolean(data.isOwner));
         setIsAdminView(Boolean(data.isAdminView));
         setUserRole(data.userRole === 'viewer' ? 'viewer' : 'editor');
-        setShareVisibility(data.shareVisibility === 'invited' ? 'invited' : 'signed-in');
-        setShareRole(data.shareRole === 'viewer' ? 'viewer' : 'editor');
+        setShareVisibility(data.shareVisibility === 'signed-in' ? 'signed-in' : 'invited');
+        setShareRole(data.shareRole === 'editor' ? 'editor' : 'viewer');
         setInvitedEmails(Array.isArray(data.invitedEmails) ? data.invitedEmails : []);
         setPermissionsLoaded(true);
 
@@ -334,7 +459,7 @@ export const Room = () => {
           const savedActive = localStorage.getItem(`cosync_active_${roomId}`) || '';
           if (savedTabsRaw) {
             const parsed: string[] = JSON.parse(savedTabsRaw);
-            restoredTabs = parsed.filter((id) => validFileIds.has(id));
+            restoredTabs = parsed.filter((id) => validFileIds.has(id)).slice(0, 5);
           }
           if (savedActive && validFileIds.has(savedActive)) {
             restoredActive = savedActive;
@@ -343,7 +468,7 @@ export const Room = () => {
         }
 
         if (restoredTabs.length === 0) {
-          const firstFile = loadedFiles.find((f) => f.type !== 'folder');
+          const firstFile = pickEntryFile(loadedFiles);
           if (firstFile) {
             restoredTabs = [firstFile.id];
             restoredActive = firstFile.id;
@@ -355,7 +480,7 @@ export const Room = () => {
         setOpenTabIds(restoredTabs);
         setActiveFileId(restoredActive);
       } catch (error) {
-        console.error("Failed to fetch room data:", error);
+        console.error('Failed to fetch room data:', error);
         setRoomError(error instanceof Error ? error.message : 'Failed to load workspace');
       } finally {
         setIsLoading(false);
@@ -390,7 +515,7 @@ export const Room = () => {
       };
 
       ws.onerror = (error) => {
-        console.error("WebSocket Error:", error);
+        console.error('WebSocket Error:', error);
       };
 
       ws.onclose = () => {
@@ -465,7 +590,18 @@ export const Room = () => {
       if (reconnectTimer) clearTimeout(reconnectTimer);
       Object.values(typingTimersRef.current).forEach(clearTimeout);
       typingTimersRef.current = {};
-      socketRef.current?.close();
+      const ws = socketRef.current;
+      if (ws) {
+        ws.onerror = null;
+        ws.onclose = null;
+        ws.onmessage = null;
+        if (ws.readyState === WebSocket.OPEN) {
+          ws.close();
+        } else if (ws.readyState === WebSocket.CONNECTING) {
+          ws.onopen = () => ws.close();
+        }
+      }
+      socketRef.current = null;
     };
   }, [roomId, hasUser, token, isAuthLoading]);
 
@@ -545,16 +681,19 @@ export const Room = () => {
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'p' && !e.shiftKey) {
         e.preventDefault();
+        e.stopPropagation();
         setQuickOpenQuery('');
         setQuickOpenIndex(0);
         setShowQuickOpen(true);
       } else if ((e.ctrlKey || e.metaKey) && (e.key.toLowerCase() === 'k' || (e.shiftKey && e.key.toLowerCase() === 'p'))) {
         e.preventDefault();
+        e.stopPropagation();
         setCommandQuery('');
         setCommandIndex(0);
         setShowCommandPalette(true);
       } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'b') {
         e.preventDefault();
+        e.stopPropagation();
         setSidebarPanelOpen(prev => !prev);
       } else if (e.key === '?' && !e.ctrlKey && !e.metaKey) {
         const target = e.target as HTMLElement | null;
@@ -571,8 +710,8 @@ export const Room = () => {
       }
     };
 
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => window.removeEventListener('keydown', onKeyDown, true);
   }, []);
 
   const handleSelectFile = useCallback((id: string) => {
@@ -732,8 +871,8 @@ export const Room = () => {
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Failed to update sharing');
-      const nextVisibility = data.shareVisibility === 'invited' ? 'invited' : 'signed-in';
-      const nextRole = data.shareRole === 'viewer' ? 'viewer' : 'editor';
+      const nextVisibility = data.shareVisibility === 'signed-in' ? 'signed-in' : 'invited';
+      const nextRole = data.shareRole === 'editor' ? 'editor' : 'viewer';
       setShareVisibility(nextVisibility);
       setShareRole(nextRole);
       setInvitedEmails(Array.isArray(data.invitedEmails) ? data.invitedEmails : []);
@@ -761,11 +900,13 @@ export const Room = () => {
         headers: { Authorization: `Bearer ${token}` }
       });
       const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Failed to regenerate link');
-      showToast('Invite link regenerated');
-      navigate(`/workspace/${data.roomId}`, { replace: true });
+      if (!res.ok) throw new Error(data.error || 'Failed to reset invite link');
+      if (data.shareCode) {
+        setShareCode(data.shareCode);
+      }
+      showToast('Invite link reset — previous links revoked');
     } catch (err) {
-      showToast(err instanceof Error ? err.message : 'Failed to regenerate link', 'error');
+      showToast(err instanceof Error ? err.message : 'Failed to reset invite link', 'error');
     }
   };
 
@@ -898,7 +1039,7 @@ export const Room = () => {
             }}
           >
             <h2 style={{ margin: 0, fontSize: '18px', fontWeight: 600 }}>Sign in required</h2>
-            <p style={{ margin: 0, fontSize: '13.5px', color: 'var(--muted)' }}>
+            <p style={{ margin: 0, fontSize: '13.5px', color: 'var(--text-secondary)' }}>
               Sign in to open and collaborate in this workspace.
             </p>
 
@@ -907,9 +1048,10 @@ export const Room = () => {
                 className="cs-focus-wrap"
                 style={{
                   width: '100%',
-                  borderRadius: '10px',
+                  borderRadius: '6px',
+                  border: '1px solid var(--border)',
                   overflow: 'hidden',
-                  backgroundColor: '#FFFFFF',
+                  backgroundColor: resolvedTheme === 'dark' ? '#131314' : '#FFFFFF',
                   display: 'flex',
                   justifyContent: 'center'
                 }}
@@ -926,7 +1068,7 @@ export const Room = () => {
                     }
                   }}
                   onError={() => setAuthError('Google Sign-In failed')}
-                  theme="outline"
+                  theme={resolvedTheme === 'dark' ? 'filled_black' : 'outline'}
                   size="large"
                   shape="rectangular"
                   text="continue_with"
@@ -935,13 +1077,13 @@ export const Room = () => {
                 />
               </div>
             ) : (
-              <div style={{ fontSize: '12.5px', color: 'var(--warning)' }}>
+              <div style={{ fontSize: '12.5px', color: 'var(--warning-text)' }}>
                 Missing VITE_GOOGLE_CLIENT_ID
               </div>
             )}
 
             {authError && (
-              <div style={{ color: 'var(--danger)', fontSize: '12.5px' }}>
+              <div style={{ color: 'var(--danger-text)', fontSize: '12.5px' }}>
                 {authError}
               </div>
             )}
@@ -957,7 +1099,7 @@ export const Room = () => {
         <Navbar user={user} onLogout={handleLogout} />
         <div style={{ flex: 1, display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', gap: '14px', padding: '20px', textAlign: 'center' }}>
           <h2 style={{ margin: 0, fontSize: '20px', fontWeight: 600 }}>Workspace not found</h2>
-          <p style={{ margin: 0, color: 'var(--muted)', fontSize: '14px', maxWidth: '400px' }}>{roomError}</p>
+          <p style={{ margin: 0, color: 'var(--text-secondary)', fontSize: '14px', maxWidth: '400px' }}>{roomError}</p>
           <button
             onClick={() => navigate('/')}
             className="cs-btn-primary"
@@ -973,27 +1115,37 @@ export const Room = () => {
   if (isAuthLoading || isLoading) {
     return (
       <div style={{ display: 'flex', flexDirection: 'column', height: '100vh', width: '100vw', backgroundColor: 'var(--bg)', overflow: 'hidden' }}>
-        <div style={{ height: '52px', backgroundColor: 'var(--surface)', borderBottom: '1px solid var(--border)', display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '0 20px' }}>
-          <div className="cs-skeleton" style={{ width: '200px', height: '20px' }} />
-          <div style={{ display: 'flex', gap: '8px' }}>
-            <div className="cs-skeleton" style={{ width: '70px', height: '30px' }} />
-            <div className="cs-skeleton" style={{ width: '110px', height: '30px', borderRadius: '999px' }} />
-          </div>
-        </div>
+        <Navbar
+          user={user}
+          roomTitle={roomTitle}
+          shareCode={shareCode}
+          selfId={selfId}
+          activeUsers={activeUsers}
+          showRoomControls={true}
+          permissionsLoaded={false}
+          onlineLabel="Connecting..."
+          currentRoomId={roomId || ''}
+          switcherWorkspaces={switcherWorkspaces}
+          planLabel={planLabel}
+          storageSummary={storageSummary}
+          storageWarningPercent={storageWarningPercent}
+          onOpenPlans={() => navigate('/?tab=plans')}
+          onLogout={handleLogout}
+        />
         <div style={{ flex: 1, display: 'flex', overflow: 'hidden' }}>
-          <div style={{ width: '48px', backgroundColor: 'var(--surface)', borderRight: '1px solid var(--border)', padding: '12px 6px', display: 'flex', flexDirection: 'column', gap: '10px', alignItems: 'center' }}>
+          <div style={{ width: '48px', backgroundColor: 'var(--chrome)', borderRight: '1px solid var(--border)', padding: '12px 6px', display: 'flex', flexDirection: 'column', gap: '10px', alignItems: 'center' }}>
             <div className="cs-skeleton" style={{ width: '32px', height: '32px' }} />
             <div className="cs-skeleton" style={{ width: '32px', height: '32px' }} />
             <div className="cs-skeleton" style={{ width: '32px', height: '32px' }} />
           </div>
-          <div className="cs-hide-mobile" style={{ width: '260px', backgroundColor: 'var(--surface)', borderRight: '1px solid var(--border)', padding: '14px', display: 'flex', flexDirection: 'column', gap: '10px' }}>
+          <div className="cs-hide-mobile" style={{ width: '260px', backgroundColor: 'var(--surface-muted)', borderRight: '1px solid var(--border)', padding: '14px', display: 'flex', flexDirection: 'column', gap: '10px' }}>
             <div className="cs-skeleton" style={{ width: '120px', height: '14px' }} />
             <div className="cs-skeleton" style={{ width: '100%', height: '24px' }} />
             <div className="cs-skeleton" style={{ width: '85%', height: '24px' }} />
             <div className="cs-skeleton" style={{ width: '92%', height: '24px' }} />
           </div>
-          <div style={{ flex: 1, display: 'flex', flexDirection: 'column' }}>
-            <div style={{ height: '38px', backgroundColor: 'var(--surface)', borderBottom: '1px solid var(--border)', display: 'flex', alignItems: 'center', padding: '0 12px', gap: '8px' }}>
+          <div style={{ flex: 1, display: 'flex', flexDirection: 'column', backgroundColor: 'var(--surface)' }}>
+            <div style={{ height: '38px', backgroundColor: 'var(--surface-muted)', borderBottom: '1px solid var(--border)', display: 'flex', alignItems: 'center', padding: '0 12px', gap: '8px' }}>
               <div className="cs-skeleton" style={{ width: '110px', height: '22px' }} />
               <div className="cs-skeleton" style={{ width: '100px', height: '22px' }} />
             </div>
@@ -1016,12 +1168,12 @@ export const Room = () => {
     if (connectionState === 'connecting') return 'Connecting...';
     if (isAdminView) return 'Admin view · Read-only';
     if (userRole === 'viewer') return 'Connected · View-only';
-    return 'Auto-sync · Connected';
+    return 'Synced';
   };
 
   const getStatusDotColor = () => {
-    if (connectionState !== 'connected') return 'var(--warning)';
-    return 'var(--success)';
+    if (connectionState !== 'connected') return 'var(--warning-dot)';
+    return 'var(--success-dot)';
   };
 
   const hasGitChanges = Boolean(gitStatus && gitStatus.changedCount > 0);
@@ -1036,7 +1188,7 @@ export const Room = () => {
     { id: 'explorer', label: 'Open Explorer', shortcut: 'Ctrl+B', icon: 'folder', run: () => setRequestedSidebarTab({ tab: 'explorer', nonce: Date.now() }) },
     { id: 'search', label: 'Search Across Files', shortcut: '', icon: 'search', run: () => setRequestedSidebarTab({ tab: 'search', nonce: Date.now() }) },
     { id: 'git', label: 'Open Source Control', shortcut: '', icon: 'git', run: () => setRequestedSidebarTab({ tab: 'git', nonce: Date.now() }) },
-    { id: 'settings', label: 'Open Editor Settings', shortcut: '', icon: 'settings', run: () => setRequestedSidebarTab({ tab: 'settings', nonce: Date.now() }) },
+    { id: 'settings', label: 'Open Settings', shortcut: '', icon: 'settings', run: () => setRequestedSidebarTab({ tab: 'settings', nonce: Date.now() }) },
     { id: 'toggle-sidebar', label: 'Toggle Sidebar Panel', shortcut: 'Ctrl+B', icon: 'sidebar', run: () => setSidebarPanelOpen(prev => !prev) },
     { id: 'toggle-wrap', label: `Word Wrap: ${editorSettings.wordWrap ? 'Off' : 'On'}`, shortcut: '', icon: 'wrap', run: () => handleChangeEditorSettings({ ...editorSettings, wordWrap: !editorSettings.wordWrap }) },
     { id: 'voice', label: voice.voiceJoined ? (voice.isMuted ? 'Unmute Microphone' : 'Mute Microphone') : 'Join Voice Chat', shortcut: '', icon: 'mic', run: () => (voice.voiceJoined ? voice.toggleMute() : voice.joinVoice()) },
@@ -1048,21 +1200,33 @@ export const Room = () => {
   ].filter((cmd) => cmd.label.toLowerCase().includes(commandQuery.trim().toLowerCase()));
 
   const renderPaletteIcon = (kind: string) => {
-    const props = { width: 14, height: 14, viewBox: '0 0 16 16', fill: 'none', stroke: 'var(--muted)', strokeWidth: 1.5, strokeLinecap: 'round' as const, strokeLinejoin: 'round' as const, style: { flexShrink: 0 } };
-    if (kind === 'search') return <svg {...props}><circle cx="7" cy="7" r="4.5" /><line x1="10.5" y1="10.5" x2="14" y2="14" /></svg>;
-    if (kind === 'git') return <svg {...props}><circle cx="11.5" cy="11.5" r="2" /><circle cx="4.5" cy="4.5" r="2" /><path d="M4.5 14V6.5a5 5 0 0 0 5 5" /></svg>;
-    if (kind === 'folder') return <svg {...props}><path d="M2 4a1 1 0 0 1 1-1h3l1.2 1.4H13a1 1 0 0 1 1 1v6.6a1 1 0 0 1-1 1H3a1 1 0 0 1-1-1V4Z" /></svg>;
-    if (kind === 'mic') return <svg {...props}><rect x="6" y="2" width="4" height="7" rx="2" /><path d="M3.5 7.5a4.5 4.5 0 0 0 9 0" /><line x1="8" y1="12" x2="8" y2="14.5" /></svg>;
-    if (kind === 'settings') return <svg {...props}><circle cx="8" cy="8" r="2.2" /><path d="M8 2v1.5M8 12.5V14M2 8h1.5M12.5 8H14M3.8 3.8l1 1M11.2 11.2l1 1M12.2 3.8l-1 1M4.8 11.2l-1 1" /></svg>;
-    if (kind === 'zip') return <svg {...props}><path d="M8 2.5v7" /><polyline points="5.5 7 8 9.5 10.5 7" /><path d="M3 11.5v1.5a1 1 0 0 0 1 1h8a1 1 0 0 0 1-1v-1.5" /></svg>;
-    return <svg {...props}><path d="M9.5 1.5H4a1 1 0 0 0-1 1v11a1 1 0 0 0 1 1h8a1 1 0 0 0 1-1V5L9.5 1.5Z" /><path d="M9.5 1.5V5H13" /></svg>;
+    const color = 'var(--text-muted)';
+    if (kind === 'search') return <SearchIcon size={15} color={color} />;
+    if (kind === 'git') return <GitBranchIcon size={15} color={color} />;
+    if (kind === 'folder') return <FolderIcon size={15} color={color} />;
+    if (kind === 'mic') return <MicIcon size={15} color={color} />;
+    if (kind === 'settings') return <SettingsIcon size={15} color={color} />;
+    if (kind === 'zip') return <DownloadIcon size={15} color={color} />;
+    if (kind === 'key') return <KeyboardIcon size={15} color={color} />;
+    if (kind === 'compass') return <CompassIcon size={15} color={color} />;
+    if (kind === 'wrap') return <WrapTextIcon size={15} color={color} />;
+    if (kind === 'sidebar') return <PanelLeftIcon size={15} color={color} />;
+    return <FileIcon size={15} color={color} />;
   };
 
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', height: '100vh', width: '100vw', backgroundColor: 'var(--bg)', color: 'var(--text)', overflow: 'hidden' }}>
+    <div style={{ display: 'flex', flexDirection: 'column', height: '100vh', width: '100vw', backgroundColor: 'var(--surface)', color: 'var(--text)', overflow: 'hidden' }}>
       <Navbar
         roomTitle={roomTitle}
+        shareCode={shareCode}
+        selfId={selfId}
         activeUsers={activeUsers}
+        currentRoomId={roomId || ''}
+        switcherWorkspaces={switcherWorkspaces}
+        planLabel={planLabel}
+        storageSummary={storageSummary}
+        storageWarningPercent={storageWarningPercent}
+        onOpenPlans={() => navigate('/?tab=plans')}
         speakingUserIds={voice.speakingUserIds}
         showRoomControls={true}
         isOwner={isOwner}
@@ -1103,18 +1267,21 @@ export const Room = () => {
       />
 
       {isAdminView && (
-        <div style={{
-          padding: '8px 18px',
-          backgroundColor: 'var(--accent-soft)',
-          borderBottom: '1px solid rgba(99, 102, 241, 0.35)',
-          color: '#E0E7FF',
-          fontSize: '12.5px',
-          display: 'flex',
-          alignItems: 'center',
-          justifyContent: 'space-between',
-          flexWrap: 'wrap',
-          gap: '10px'
-        }}>
+        <div
+          className="cs-callout-neutral"
+          style={{
+            padding: '8px 18px',
+            borderLeft: 'none',
+            borderRight: 'none',
+            borderTop: 'none',
+            fontSize: '12.5px',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            flexWrap: 'wrap',
+            gap: '10px'
+          }}
+        >
           <span>
             Viewing as administrator (read-only) — Owned by {ownerName || 'another user'}. This inspection is recorded in the admin audit log.
           </span>
@@ -1123,12 +1290,13 @@ export const Room = () => {
             className="cs-btn-secondary"
             style={{ height: '26px', padding: '0 10px', fontSize: '12px' }}
           >
-            ← Back to Admin Console
+            <ArrowLeftIcon size={13} />
+            <span>Back to Admin Console</span>
           </button>
         </div>
       )}
 
-      <div style={{ flex: 1, display: 'flex', overflow: 'hidden' }}>
+      <div className="cs-view-enter" style={{ flex: 1, display: 'flex', overflow: 'hidden' }}>
         <Sidebar
           files={files}
           activeFileId={activeFile?.id || ''}
@@ -1193,19 +1361,19 @@ export const Room = () => {
                       gap: '8px',
                       padding: '0 8px 0 14px',
                       borderRight: '1px solid var(--border)',
-                      borderBottom: isActive ? '2px solid var(--accent)' : '2px solid transparent',
+                      borderTop: isActive ? '2px solid var(--accent)' : '2px solid transparent',
                       backgroundColor: isActive ? 'var(--bg)' : 'transparent',
-                      color: isActive ? 'var(--text)' : 'var(--muted)',
+                      color: isActive ? 'var(--text)' : 'var(--text-secondary)',
                       fontSize: '12.5px',
                       fontWeight: isActive ? 500 : 400,
-                      fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace',
+                      fontFamily: 'inherit',
                       cursor: 'pointer',
                       whiteSpace: 'nowrap',
                       userSelect: 'none'
                     }}
                   >
                     {tabTypers.length > 0 && (
-                      <span style={{ width: '6px', height: '6px', borderRadius: '50%', backgroundColor: 'var(--success)', flexShrink: 0 }} />
+                      <span style={{ width: '6px', height: '6px', borderRadius: '50%', backgroundColor: 'var(--success-dot)', flexShrink: 0 }} />
                     )}
                     <span>{baseName}</span>
                     <button
@@ -1223,35 +1391,160 @@ export const Room = () => {
                         display: 'inline-flex',
                         alignItems: 'center',
                         justifyContent: 'center',
-                        fontSize: '14px',
-                        lineHeight: 1,
                         cursor: 'pointer',
                         padding: 0
                       }}
                     >
-                      ×
+                      <CloseIcon size={13} />
                     </button>
                   </div>
                 );
               })}
             </div>
 
-            {activeFile && activeFile.language === 'markdown' && (
-              <div style={{ display: 'flex', alignItems: 'center', gap: '6px', padding: '0 10px', flexShrink: 0 }}>
-                <button
-                  onClick={() => setMarkdownPreview(prev => !prev)}
-                  className="cs-btn-secondary"
-                  style={{ height: '26px', padding: '0 10px', fontSize: '11.5px' }}
-                >
-                  {markdownPreview ? 'Code' : 'Preview'}
-                </button>
+            {((activeFile && activeFile.language === 'markdown') || openTabs.length > 3) && (
+              <div style={{ display: 'flex', alignItems: 'center', gap: '6px', padding: '0 10px', flexShrink: 0, position: 'relative' }}>
+                {activeFile && activeFile.language === 'markdown' && (
+                  <button
+                    onClick={() => setMarkdownPreview(prev => !prev)}
+                    className="cs-btn-secondary"
+                    style={{ height: '26px', padding: '0 10px', fontSize: '12px' }}
+                  >
+                    {markdownPreview ? <CodeIcon size={13} /> : <EyeIcon size={13} />}
+                    <span>{markdownPreview ? 'Code' : 'Preview'}</span>
+                  </button>
+                )}
+                {openTabs.length > 3 && (
+                  <div style={{ position: 'relative' }}>
+                    <button
+                      type="button"
+                      onClick={() => setShowTabsMenu(prev => !prev)}
+                      title="Open tabs list"
+                      className="cs-btn-secondary"
+                      style={{ height: '26px', padding: '0 8px', fontSize: '12px', gap: '4px' }}
+                    >
+                      <span>{openTabs.length} tabs</span>
+                      <ChevronDownIcon size={12} />
+                    </button>
+                    {showTabsMenu && (
+                      <div
+                        className="cs-popover"
+                        style={{
+                          position: 'absolute',
+                          top: '32px',
+                          right: 0,
+                          width: '230px',
+                          maxHeight: '260px',
+                          overflowY: 'auto',
+                          padding: '5px',
+                          display: 'flex',
+                          flexDirection: 'column',
+                          gap: '2px',
+                          zIndex: 250
+                        }}
+                      >
+                        {openTabs.map((t) => {
+                          const selected = activeFile?.id === t.id;
+                          return (
+                            <div key={t.id} style={{ display: 'flex', alignItems: 'center', gap: '4px' }}>
+                              <button
+                                onClick={() => {
+                                  setActiveFileId(t.id);
+                                  setShowTabsMenu(false);
+                                }}
+                                className="cs-nav-item"
+                                style={{
+                                  flex: 1,
+                                  minWidth: 0,
+                                  padding: '6px 8px',
+                                  fontSize: '12px',
+                                  fontFamily: 'monospace',
+                                  textAlign: 'left',
+                                  whiteSpace: 'nowrap',
+                                  overflow: 'hidden',
+                                  textOverflow: 'ellipsis',
+                                  backgroundColor: selected ? 'var(--accent-soft)' : 'transparent',
+                                  color: selected ? 'var(--accent)' : 'var(--text)'
+                                }}
+                              >
+                                {t.name}
+                              </button>
+                              <button
+                                onClick={(e) => handleCloseTab(t.id, e)}
+                                title="Close tab"
+                                className="cs-btn-ghost"
+                                style={{ width: '22px', height: '22px', padding: 0, flexShrink: 0 }}
+                              >
+                                <CloseIcon size={12} />
+                              </button>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+                )}
               </div>
             )}
           </div>
 
+          {activeFile && (
+            <div style={{
+              height: '30px',
+              minHeight: '30px',
+              display: 'flex',
+              alignItems: 'center',
+              gap: '6px',
+              padding: '0 14px',
+              backgroundColor: 'var(--bg)',
+              borderBottom: '1px solid var(--border)',
+              fontSize: '12px',
+              color: 'var(--text-muted)',
+              overflow: 'hidden'
+            }}>
+              {activeFile.name.split('/').filter(Boolean).map((segment, index, arr) => {
+                const isLast = index === arr.length - 1;
+                return (
+                  <span key={`${segment}-${index}`} style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', minWidth: 0 }}>
+                    {index > 0 && <span style={{ color: 'var(--text-disabled)' }}>/</span>}
+                    <span style={{
+                      color: isLast ? 'var(--text)' : 'var(--text-secondary)',
+                      fontWeight: isLast ? 500 : 400,
+                      overflow: 'hidden',
+                      textOverflow: 'ellipsis',
+                      whiteSpace: 'nowrap'
+                    }}>
+                      {segment}
+                    </span>
+                  </span>
+                );
+              })}
+            </div>
+          )}
+
           <div style={{ flex: 1, display: 'flex', flexDirection: 'column', overflow: 'hidden' }}>
             {activeFile ? (
-              markdownPreview && activeFile.language === 'markdown' ? (
+              isBinaryFile(activeFile) ? (
+                <div style={{
+                  flex: 1,
+                  display: 'flex',
+                  flexDirection: 'column',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  gap: '10px',
+                  padding: '28px',
+                  textAlign: 'center',
+                  color: 'var(--text-secondary)'
+                }}>
+                  <span className="cs-pill">Binary file</span>
+                  <div style={{ fontSize: '15px', fontWeight: 600, color: 'var(--text)', fontFamily: 'monospace' }}>
+                    {activeFile.name}
+                  </div>
+                  <div style={{ fontSize: '13px', maxWidth: '380px', lineHeight: 1.55 }}>
+                    Text preview and inline editing are disabled for binary or media files ({new Blob([activeFile.content || '']).size} bytes).
+                  </div>
+                </div>
+              ) : markdownPreview && activeFile.language === 'markdown' ? (
                 <div style={{ flex: 1, overflowY: 'auto', padding: '28px 36px', maxWidth: '820px', width: '100%' }}>
                   {renderMarkdownLines(activeFile.content || '')}
                 </div>
@@ -1263,7 +1556,7 @@ export const Room = () => {
                   tabSize={editorSettings.tabSize}
                   wordWrap={editorSettings.wordWrap}
                   lineNumbers={editorSettings.lineNumbers}
-                  theme={editorSettings.theme || 'obsidian'}
+                  theme={editorSettings.theme || 'auto'}
                   readOnly={userRole === 'viewer'}
                   highlightLine={
                     activeSpeaker && activeSpeaker.activeFileId === activeFile.id
@@ -1283,7 +1576,7 @@ export const Room = () => {
                 alignItems: 'center',
                 justifyContent: 'center',
                 gap: '8px',
-                color: 'var(--muted)',
+                color: 'var(--text-secondary)',
                 textAlign: 'center',
                 padding: '24px'
               }}>
@@ -1304,18 +1597,18 @@ export const Room = () => {
       <footer data-tour="tour-status" style={{
         height: '28px',
         minHeight: '28px',
-        backgroundColor: 'var(--surface)',
+        backgroundColor: 'var(--chrome)',
         borderTop: '1px solid var(--border)',
         display: 'flex',
         alignItems: 'center',
         justifyContent: 'space-between',
         padding: '0 14px',
-        fontSize: '12.5px',
-        color: 'var(--muted)'
+        fontSize: '12px',
+        color: 'var(--text-secondary)'
       }}>
         <div style={{ display: 'flex', alignItems: 'center', gap: '14px' }}>
           <span style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}>
-            <span style={{ width: '7px', height: '7px', borderRadius: '50%', backgroundColor: getStatusDotColor() }} />
+            <span style={{ width: '6px', height: '6px', borderRadius: '50%', backgroundColor: getStatusDotColor() }} />
             {getConnectionStatusText()}
           </span>
           {githubRepo && (
@@ -1323,11 +1616,8 @@ export const Room = () => {
               {githubBranch || 'main'}
             </span>
           )}
-          <span aria-live="polite">
-            {onlineLabel}
-          </span>
           {activeFileTypers.length > 0 && (
-            <span style={{ color: 'var(--success)', fontWeight: 500 }}>
+            <span style={{ color: 'var(--success-text)', fontWeight: 500 }}>
               {activeFileTypers.join(', ')} typing...
             </span>
           )}
@@ -1335,13 +1625,11 @@ export const Room = () => {
             <button
               onClick={() => handleJumpToUser(activeSpeaker)}
               title="Click to jump to speaker's cursor"
+              className="cs-callout-success"
               style={{
-                border: 'none',
-                background: 'var(--success-soft)',
-                color: 'var(--success)',
                 borderRadius: '4px',
                 padding: '1px 7px',
-                fontSize: '11.5px',
+                fontSize: '12px',
                 fontWeight: 500,
                 cursor: 'pointer'
               }}
@@ -1351,21 +1639,13 @@ export const Room = () => {
           )}
         </div>
 
-        <div style={{ display: 'flex', alignItems: 'center', gap: '14px', fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace', fontSize: '11.5px' }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: '14px', fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace', fontSize: '12px' }}>
           {activeFile && (
             <span>Ln {cursorPos.line}, Col {cursorPos.col}</span>
           )}
           <span>{getLanguageLabel(activeFile)}</span>
           <span className="cs-hide-mobile">Spaces: {editorSettings.tabSize}</span>
           <span className="cs-hide-mobile">UTF-8</span>
-          <button
-            onClick={() => setShowShortcutsModal(true)}
-            title="Keyboard shortcuts (?)"
-            className="cs-btn-ghost cs-hide-mobile"
-            style={{ height: '20px', padding: '0 6px', fontSize: '11px' }}
-          >
-            ?
-          </button>
         </div>
       </footer>
 
@@ -1439,7 +1719,7 @@ export const Room = () => {
       {showQuickOpen && (
         <div
           onClick={() => setShowQuickOpen(false)}
-          style={{ position: 'fixed', inset: 0, backgroundColor: 'rgba(0, 0, 0, 0.55)', display: 'flex', justifyContent: 'center', paddingTop: '80px', zIndex: 1300 }}
+          style={{ position: 'fixed', inset: 0, backgroundColor: 'var(--backdrop)', display: 'flex', justifyContent: 'center', paddingTop: '80px', zIndex: 1300 }}
         >
           <div
             onClick={(e) => e.stopPropagation()}
@@ -1473,31 +1753,39 @@ export const Room = () => {
             />
             <div style={{ overflowY: 'auto', maxHeight: '280px', display: 'flex', flexDirection: 'column', gap: '2px' }}>
               {quickOpenFiles.length === 0 ? (
-                <div style={{ padding: '14px', textAlign: 'center', color: 'var(--muted)', fontSize: '12.5px' }}>
+                <div style={{ padding: '14px', textAlign: 'center', color: 'var(--text-muted)', fontSize: '12.5px' }}>
                   No matching files
                 </div>
               ) : (
-                quickOpenFiles.map((f, idx) => (
-                  <button
-                    key={f.id}
-                    onClick={() => {
-                      handleSelectFile(f.id);
-                      setShowQuickOpen(false);
-                    }}
-                    className="cs-nav-item"
-                    style={{
-                      width: '100%',
-                      padding: '8px 10px',
-                      textAlign: 'left',
-                      fontSize: '13px',
-                      fontFamily: 'monospace',
-                      backgroundColor: idx === Math.min(quickOpenIndex, quickOpenFiles.length - 1) ? 'var(--raised)' : 'transparent',
-                      color: idx === Math.min(quickOpenIndex, quickOpenFiles.length - 1) ? 'var(--text)' : 'var(--muted)'
-                    }}
-                  >
-                    {f.name}
-                  </button>
-                ))
+                quickOpenFiles.map((f, idx) => {
+                  const selected = idx === Math.min(quickOpenIndex, quickOpenFiles.length - 1);
+                  return (
+                    <button
+                      key={f.id}
+                      onClick={() => {
+                        handleSelectFile(f.id);
+                        setShowQuickOpen(false);
+                      }}
+                      className="cs-nav-item"
+                      style={{
+                        width: '100%',
+                        padding: '8px 10px',
+                        textAlign: 'left',
+                        fontSize: '13px',
+                        fontFamily: 'monospace',
+                        display: 'flex',
+                        alignItems: 'center',
+                        gap: '8px',
+                        backgroundColor: selected ? 'var(--surface-hover)' : 'transparent',
+                        color: selected ? 'var(--text)' : 'var(--text-secondary)',
+                        fontWeight: selected ? 500 : 400
+                      }}
+                    >
+                      <FileIcon size={14} color="var(--text-muted)" />
+                      <span>{f.name}</span>
+                    </button>
+                  );
+                })
               )}
             </div>
             <div style={{
@@ -1506,11 +1794,15 @@ export const Room = () => {
               display: 'flex',
               alignItems: 'center',
               justifyContent: 'space-between',
-              fontSize: '11.5px',
-              color: 'var(--muted)'
+              fontSize: '12px',
+              color: 'var(--text-muted)'
             }}>
-              <span>↑↓ navigate · Enter open</span>
-              <span>Esc close</span>
+              <span style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}>
+                <span className="cs-kbd">↑↓</span> navigate · <span className="cs-kbd">Enter</span> open
+              </span>
+              <span style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}>
+                <span className="cs-kbd">Esc</span> close
+              </span>
             </div>
           </div>
         </div>
@@ -1519,7 +1811,7 @@ export const Room = () => {
       {showCommandPalette && (
         <div
           onClick={() => setShowCommandPalette(false)}
-          style={{ position: 'fixed', inset: 0, backgroundColor: 'rgba(0, 0, 0, 0.55)', display: 'flex', justifyContent: 'center', paddingTop: '80px', zIndex: 1300 }}
+          style={{ position: 'fixed', inset: 0, backgroundColor: 'var(--backdrop)', display: 'flex', justifyContent: 'center', paddingTop: '80px', zIndex: 1300 }}
         >
           <div
             onClick={(e) => e.stopPropagation()}
@@ -1553,38 +1845,42 @@ export const Room = () => {
             />
             <div style={{ overflowY: 'auto', maxHeight: '285px', display: 'flex', flexDirection: 'column', gap: '2px' }}>
               {commands.length === 0 ? (
-                <div style={{ padding: '14px', textAlign: 'center', color: 'var(--muted)', fontSize: '12.5px' }}>
+                <div style={{ padding: '14px', textAlign: 'center', color: 'var(--text-muted)', fontSize: '12.5px' }}>
                   No matching commands
                 </div>
               ) : (
-                commands.map((cmd, idx) => (
-                  <button
-                    key={cmd.id}
-                    onClick={() => {
-                      setShowCommandPalette(false);
-                      cmd.run();
-                    }}
-                    className="cs-nav-item"
-                    style={{
-                      width: '100%',
-                      padding: '8px 10px',
-                      display: 'flex',
-                      justifyContent: 'space-between',
-                      alignItems: 'center',
-                      fontSize: '13px',
-                      backgroundColor: idx === Math.min(commandIndex, commands.length - 1) ? 'var(--raised)' : 'transparent',
-                      color: idx === Math.min(commandIndex, commands.length - 1) ? 'var(--text)' : 'var(--muted)'
-                    }}
-                  >
-                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: '9px' }}>
-                      {renderPaletteIcon(cmd.icon)}
-                      <span>{cmd.label}</span>
-                    </span>
-                    {cmd.shortcut && (
-                      <span style={{ fontSize: '11.5px', color: 'var(--muted)', fontFamily: 'monospace' }}>{cmd.shortcut}</span>
-                    )}
-                  </button>
-                ))
+                commands.map((cmd, idx) => {
+                  const selected = idx === Math.min(commandIndex, commands.length - 1);
+                  return (
+                    <button
+                      key={cmd.id}
+                      onClick={() => {
+                        setShowCommandPalette(false);
+                        cmd.run();
+                      }}
+                      className="cs-nav-item"
+                      style={{
+                        width: '100%',
+                        padding: '8px 10px',
+                        display: 'flex',
+                        justifyContent: 'space-between',
+                        alignItems: 'center',
+                        fontSize: '13px',
+                        backgroundColor: selected ? 'var(--surface-hover)' : 'transparent',
+                        color: selected ? 'var(--text)' : 'var(--text-secondary)',
+                        fontWeight: selected ? 500 : 400
+                      }}
+                    >
+                      <span style={{ display: 'inline-flex', alignItems: 'center', gap: '9px' }}>
+                        {renderPaletteIcon(cmd.icon)}
+                        <span>{cmd.label}</span>
+                      </span>
+                      {cmd.shortcut && (
+                        <span className="cs-kbd">{cmd.shortcut}</span>
+                      )}
+                    </button>
+                  );
+                })
               )}
             </div>
             <div style={{
@@ -1593,11 +1889,15 @@ export const Room = () => {
               display: 'flex',
               alignItems: 'center',
               justifyContent: 'space-between',
-              fontSize: '11.5px',
-              color: 'var(--muted)'
+              fontSize: '12px',
+              color: 'var(--text-muted)'
             }}>
-              <span>↑↓ navigate · Enter open</span>
-              <span>Esc close</span>
+              <span style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}>
+                <span className="cs-kbd">↑↓</span> navigate · <span className="cs-kbd">Enter</span> run
+              </span>
+              <span style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}>
+                <span className="cs-kbd">Esc</span> close
+              </span>
             </div>
           </div>
         </div>
@@ -1606,7 +1906,7 @@ export const Room = () => {
       {showShortcutsModal && (
         <div
           onClick={() => setShowShortcutsModal(false)}
-          style={{ position: 'fixed', inset: 0, backgroundColor: 'rgba(0, 0, 0, 0.7)', display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '20px', zIndex: 1300 }}
+          style={{ position: 'fixed', inset: 0, backgroundColor: 'var(--backdrop)', display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '20px', zIndex: 1300 }}
         >
           <div
             onClick={(e) => e.stopPropagation()}
@@ -1615,7 +1915,9 @@ export const Room = () => {
           >
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
               <h3 style={{ margin: 0, fontSize: '16px', fontWeight: 600 }}>Keyboard Shortcuts</h3>
-              <button onClick={() => setShowShortcutsModal(false)} className="cs-btn-ghost" style={{ width: '28px', height: '28px', padding: 0 }}>×</button>
+              <button onClick={() => setShowShortcutsModal(false)} className="cs-btn-ghost" style={{ width: '28px', height: '28px', padding: 0 }}>
+                <CloseIcon size={16} />
+              </button>
             </div>
             <div style={{ display: 'flex', flexDirection: 'column', gap: '10px', fontSize: '13px' }}>
               {[
@@ -1628,8 +1930,8 @@ export const Room = () => {
                 ['Show Shortcuts', '?']
               ].map(([label, keys]) => (
                 <div key={label} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                  <span style={{ color: 'var(--muted)' }}>{label}</span>
-                  <span style={{ fontFamily: 'monospace', fontSize: '12px', backgroundColor: 'var(--bg)', border: '1px solid var(--border)', padding: '2px 8px', borderRadius: '4px' }}>{keys}</span>
+                  <span style={{ color: 'var(--text-secondary)' }}>{label}</span>
+                  <span className="cs-kbd">{keys}</span>
                 </div>
               ))}
             </div>
@@ -1643,7 +1945,7 @@ export const Room = () => {
           style={{
             position: 'fixed',
             inset: 0,
-            backgroundColor: 'rgba(0, 0, 0, 0.72)',
+            backgroundColor: 'var(--backdrop)',
             display: 'flex',
             alignItems: 'center',
             justifyContent: 'center',
@@ -1669,25 +1971,25 @@ export const Room = () => {
               <h3 style={{ margin: 0, fontSize: '16px', fontWeight: 600, color: 'var(--text)' }}>
                 Push to GitHub
               </h3>
-              <p style={{ margin: '4px 0 0', fontSize: '12.5px', color: 'var(--muted)', fontFamily: 'monospace' }}>
+              <p style={{ margin: '4px 0 0', fontSize: '12.5px', color: 'var(--text-muted)', fontFamily: 'monospace' }}>
                 {githubRepo} ({githubBranch || 'main'})
               </p>
             </div>
 
             {gitStatus?.remoteBehind && (
-              <div style={{ padding: '10px 12px', borderRadius: '6px', backgroundColor: 'rgba(251, 191, 36, 0.1)', border: '1px solid rgba(251, 191, 36, 0.35)', fontSize: '12.5px', color: 'var(--warning)' }}>
+              <div className="cs-callout-warning" style={{ padding: '10px 12px', borderRadius: '6px', fontSize: '12.5px' }}>
                 Remote branch is ahead. Pushing may overwrite changes on modified files.
               </div>
             )}
 
             <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
-              <span style={{ fontSize: '12px', fontWeight: 600, color: 'var(--muted)', textTransform: 'uppercase', letterSpacing: '0.5px' }}>
+              <span style={{ fontSize: '12px', fontWeight: 500, color: 'var(--text-secondary)' }}>
                 Changed files {gitStatus ? `(${gitStatus.changedCount})` : ''}
               </span>
               {isLoadingGitStatus ? (
                 <div className="cs-skeleton" style={{ height: '64px', width: '100%' }} />
               ) : !gitStatus || gitStatus.changedFiles.length === 0 ? (
-                <div style={{ fontSize: '12.5px', color: 'var(--muted)', padding: '10px', backgroundColor: 'var(--bg)', border: '1px solid var(--border)', borderRadius: '6px' }}>
+                <div style={{ fontSize: '12.5px', color: 'var(--text-muted)', padding: '10px', backgroundColor: 'var(--bg)', border: '1px solid var(--border)', borderRadius: '6px' }}>
                   No changes
                 </div>
               ) : (
@@ -1697,14 +1999,14 @@ export const Room = () => {
                       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: '12px', fontFamily: 'monospace' }}>
                         <span style={{ color: 'var(--text)' }}>{cf.path}</span>
                         <span style={{ display: 'flex', gap: '8px' }}>
-                          <span style={{ color: 'var(--success)' }}>+{cf.additions}</span>
-                          <span style={{ color: 'var(--danger)' }}>-{cf.deletions}</span>
+                          <span style={{ color: 'var(--success-text)' }}>+{cf.additions}</span>
+                          <span style={{ color: 'var(--danger-text)' }}>-{cf.deletions}</span>
                         </span>
                       </div>
                       {cf.diffPreview.length > 0 && (
-                        <pre style={{ margin: 0, padding: '6px 8px', backgroundColor: 'var(--surface)', borderRadius: '4px', fontSize: '11px', overflowX: 'auto', color: 'var(--muted)' }}>
+                        <pre style={{ margin: 0, padding: '6px 8px', backgroundColor: 'var(--surface)', border: '1px solid var(--border)', borderRadius: '4px', fontSize: '12px', overflowX: 'auto', color: 'var(--text-secondary)' }}>
                           {cf.diffPreview.map((line, i) => (
-                            <div key={i} style={{ color: line.startsWith('+') ? 'var(--success)' : line.startsWith('-') ? 'var(--danger)' : 'var(--muted)' }}>
+                            <div key={i} style={{ color: line.startsWith('+') ? 'var(--success-text)' : line.startsWith('-') ? 'var(--danger-text)' : 'var(--text-secondary)' }}>
                               {line}
                             </div>
                           ))}
@@ -1736,39 +2038,40 @@ export const Room = () => {
                   if (e.key === 'Escape') setShowPushModal(false);
                 }}
                 className="cs-input"
-                style={{ width: '100%', height: '40px', padding: '0 12px', fontSize: '13.5px' }}
+                style={{ width: '100%', height: '38px', padding: '0 12px', fontSize: '13.5px' }}
               />
               {hasGitChanges && !commitMessage.trim() && (
-                <span style={{ fontSize: '11.5px', color: 'var(--muted)' }}>
+                <span style={{ fontSize: '12px', color: 'var(--text-muted)' }}>
                   Commit message is required before pushing.
                 </span>
               )}
             </div>
 
             {pushError && (
-              <div style={{ fontSize: '12.5px', color: 'var(--danger)' }}>{pushError}</div>
+              <div style={{ fontSize: '12.5px', color: 'var(--danger-text)' }}>{pushError}</div>
             )}
 
             {pushSuccessUrl && (
-              <div style={{
-                padding: '10px 12px',
-                borderRadius: '6px',
-                backgroundColor: 'var(--success-soft)',
-                border: '1px solid rgba(52, 211, 153, 0.3)',
-                fontSize: '12.5px',
-                color: 'var(--success)',
-                display: 'flex',
-                justifyContent: 'space-between',
-                alignItems: 'center'
-              }}>
+              <div
+                className="cs-callout-success"
+                style={{
+                  padding: '10px 12px',
+                  borderRadius: '6px',
+                  fontSize: '12.5px',
+                  display: 'flex',
+                  justifyContent: 'space-between',
+                  alignItems: 'center'
+                }}
+              >
                 <span>Pushed successfully</span>
                 <a
                   href={pushSuccessUrl}
                   target="_blank"
                   rel="noreferrer"
-                  style={{ color: 'var(--text)', textDecoration: 'underline', fontWeight: 500 }}
+                  style={{ color: 'var(--accent)', textDecoration: 'underline', fontWeight: 500, display: 'inline-flex', alignItems: 'center', gap: '4px' }}
                 >
-                  View commit →
+                  <span>View commit</span>
+                  <ArrowRightIcon size={13} color="var(--accent)" />
                 </a>
               </div>
             )}

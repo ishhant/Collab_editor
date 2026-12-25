@@ -1,5 +1,6 @@
 import { createContext, useContext, useState, useCallback } from 'react';
 import type { ReactNode } from 'react';
+import { CheckIcon } from './Icons';
 
 type ToastType = 'success' | 'error' | 'info';
 
@@ -42,10 +43,10 @@ export const ToastProvider = ({ children }: { children: ReactNode }) => {
         }}>
           {toasts.map((toast) => {
             const dotColor = toast.type === 'error'
-              ? 'var(--danger)'
+              ? 'var(--danger-dot)'
               : toast.type === 'info'
                 ? 'var(--accent)'
-                : 'var(--success)';
+                : 'var(--success-dot)';
 
             return (
               <div
@@ -65,9 +66,7 @@ export const ToastProvider = ({ children }: { children: ReactNode }) => {
                 }}
               >
                 {toast.type === 'success' ? (
-                  <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke={dotColor} strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                    <path d="M3.5 8.5l3 3 6-6.5" />
-                  </svg>
+                  <CheckIcon size={15} color={dotColor} />
                 ) : (
                   <span style={{ width: '7px', height: '7px', borderRadius: '50%', backgroundColor: dotColor, flexShrink: 0 }} />
                 )}

@@ -10,15 +10,20 @@ const fileSchema = new mongoose.Schema({
 
 const roomSchema = new mongoose.Schema({
   roomId: { type: String, required: true, unique: true },
+  shareCode: { type: String, unique: true, sparse: true },
   name: { type: String, default: 'Untitled Workspace' },
   createdBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User' },
   githubRepo: { type: String, default: '' },
   githubBranch: { type: String, default: '' },
   githubBaseCommitSha: { type: String, default: '' },
-  shareVisibility: { type: String, enum: ['signed-in', 'invited'], default: 'signed-in' },
-  shareRole: { type: String, enum: ['editor', 'viewer'], default: 'editor' },
+  shareVisibility: { type: String, enum: ['signed-in', 'invited'], default: 'invited' },
+  shareRole: { type: String, enum: ['editor', 'viewer'], default: 'viewer' },
   invitedEmails: { type: [String], default: [] },
   isPinned: { type: Boolean, default: false },
+  isArchived: { type: Boolean, default: false },
+  isSample: { type: Boolean, default: false },
+  lastOpenedByName: { type: String, default: '' },
+  lastOpenedAt: { type: Date },
   lastEditedAt: { type: Date, default: Date.now },
   files: [fileSchema]
 }, { timestamps: true });
