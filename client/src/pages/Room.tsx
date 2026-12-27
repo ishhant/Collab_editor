@@ -302,6 +302,14 @@ export const Room = () => {
   );
   const voiceSignalHandlerRef = useRef(voice.handleSignal);
   voiceSignalHandlerRef.current = voice.handleSignal;
+  const leaveVoiceRef = useRef(voice.leaveVoice);
+  leaveVoiceRef.current = voice.leaveVoice;
+
+  useEffect(() => {
+    return () => {
+      leaveVoiceRef.current();
+    };
+  }, [roomId]);
 
   useEffect(() => {
     document.title = user ? `${roomTitle} · CoSync` : 'Sign in · CoSync';

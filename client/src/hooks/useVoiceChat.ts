@@ -16,11 +16,14 @@ interface PeerEntry {
   analyser: AnalyserNode | null;
   source: MediaStreamAudioSourceNode | null;
   pendingCandidates: RTCIceCandidateInit[];
+  makingOffer: boolean;
+  ignoreOffer: boolean;
 }
 
 const ICE_SERVERS: RTCIceServer[] = [
   { urls: 'stun:stun.l.google.com:19302' },
-  { urls: 'stun:stun1.l.google.com:19302' }
+  { urls: 'stun:stun1.l.google.com:19302' },
+  { urls: 'stun:stun2.l.google.com:19302' }
 ];
 
 const computeRms = (analyser: AnalyserNode, buf: Uint8Array<ArrayBuffer>) => {
@@ -31,6 +34,24 @@ const computeRms = (analyser: AnalyserNode, buf: Uint8Array<ArrayBuffer>) => {
     sum += centered * centered;
   }
   return Math.sqrt(sum / buf.length);
+};
+
+const describeMicError = (err: unknown): string => {
+  if (err instanceof DOMException) {
+    if (err.name === 'NotFoundError' || err.name === 'DevicesNotFoundError') {
+      return 'No microphone detected on this device';
+    }
+    if (err.name === 'NotReadableError' || err.name === 'TrackStartError') {
+      return 'Microphone is busy or blocked by another application';
+    }
+    if (err.name === 'NotAllowedError' || err.name === 'PermissionDeniedError') {
+      return 'Microphone permission denied in browser settings';
+    }
+    if (err.name === 'SecurityError') {
+      return 'Microphone access requires HTTPS or localhost';
+    }
+  }
+  return 'Unable to access microphone';
 };
 
 export const useVoiceChat = (
@@ -52,11 +73,15 @@ export const useVoiceChat = (
   const voiceJoinedRef = useRef(false);
   const effectiveMutedRef = useRef(true);
   const selfIdRef = useRef(selfId);
+  const prevSelfIdRef = useRef(selfId);
+  const onErrorRef = useRef(onError);
+  const autoplayBlockedRef = useRef(false);
 
-  selfIdRef.current = selfId;
   const effectiveMuted = manualMuted && !pttActive;
-  effectiveMutedRef.current = effectiveMuted;
-  voiceJoinedRef.current = voiceJoined;
+
+  useEffect(() => {
+    onErrorRef.current = onError;
+  }, [onError]);
 
   const sendVoiceState = useCallback((joined: boolean, muted: boolean) => {
     if (socketRef.current && socketRef.current.readyState === WebSocket.OPEN) {
@@ -79,6 +104,8 @@ export const useVoiceChat = (
   }, [socketRef]);
 
   useEffect(() => {
+    voiceJoinedRef.current = voiceJoined;
+    effectiveMutedRef.current = effectiveMuted;
     if (localStreamRef.current) {
       localStreamRef.current.getAudioTracks().forEach((t) => {
         t.enabled = voiceJoined && !effectiveMuted;
@@ -109,12 +136,40 @@ export const useVoiceChat = (
     try {
       entry.source?.disconnect();
     } catch {
+      // Ignore WebAudio disconnect errors on torn-down streams
     }
+    entry.pc.onicecandidate = null;
+    entry.pc.ontrack = null;
+    entry.pc.oniceconnectionstatechange = null;
+    entry.pc.onconnectionstatechange = null;
     entry.audioEl.srcObject = null;
     entry.audioEl.remove();
     entry.pc.close();
     peersRef.current.delete(peerId);
   }, []);
+
+  const retryBlockedPlayback = useCallback(() => {
+    if (!autoplayBlockedRef.current) return;
+    autoplayBlockedRef.current = false;
+    peersRef.current.forEach((entry) => {
+      if (entry.audioEl.srcObject && entry.audioEl.paused) {
+        entry.audioEl.play().catch(() => {
+          autoplayBlockedRef.current = true;
+        });
+      }
+    });
+  }, []);
+
+  useEffect(() => {
+    if (!voiceJoined) return;
+    const onGesture = () => retryBlockedPlayback();
+    window.addEventListener('pointerdown', onGesture);
+    window.addEventListener('keydown', onGesture);
+    return () => {
+      window.removeEventListener('pointerdown', onGesture);
+      window.removeEventListener('keydown', onGesture);
+    };
+  }, [voiceJoined, retryBlockedPlayback]);
 
   const createPeer = useCallback((peerId: string) => {
     const existing = peersRef.current.get(peerId);
@@ -123,6 +178,8 @@ export const useVoiceChat = (
     const pc = new RTCPeerConnection({ iceServers: ICE_SERVERS });
     const audioEl = document.createElement('audio');
     audioEl.autoplay = true;
+    audioEl.muted = false;
+    audioEl.volume = 1;
     audioEl.setAttribute('playsinline', 'true');
     audioEl.style.display = 'none';
     document.body.appendChild(audioEl);
@@ -133,7 +190,9 @@ export const useVoiceChat = (
       stream: null,
       analyser: null,
       source: null,
-      pendingCandidates: []
+      pendingCandidates: [],
+      makingOffer: false,
+      ignoreOffer: false
     };
     peersRef.current.set(peerId, entry);
 
@@ -149,13 +208,35 @@ export const useVoiceChat = (
       }
     };
 
+    pc.oniceconnectionstatechange = () => {
+      if (pc.iceConnectionState === 'failed' && selfIdRef.current && selfIdRef.current < peerId) {
+        try {
+          pc.restartIce();
+        } catch {
+          // Ignore if browser does not allow restartIce in current state
+        }
+      }
+    };
+
     pc.ontrack = (e) => {
-      const stream = e.streams[0];
-      if (!stream) return;
+      const stream = e.streams?.[0] ?? new MediaStream([e.track]);
       entry.stream = stream;
       entry.audioEl.srcObject = stream;
-      entry.audioEl.play().catch(() => {
-      });
+
+      const attemptPlay = () => {
+        entry.audioEl.play().catch((err) => {
+          if (err instanceof DOMException && err.name === 'NotAllowedError') {
+            if (!autoplayBlockedRef.current) {
+              autoplayBlockedRef.current = true;
+              onErrorRef.current('Click anywhere in the page to enable voice audio playback');
+            }
+          }
+        });
+      };
+
+      attemptPlay();
+      e.track.onunmute = attemptPlay;
+
       if (!entry.analyser) {
         const { analyser, source } = attachAnalyser(stream);
         entry.analyser = analyser;
@@ -166,13 +247,39 @@ export const useVoiceChat = (
     return entry;
   }, [attachAnalyser, sendSignal]);
 
+  const sendOfferToPeer = useCallback(async (peerId: string) => {
+    const entry = createPeer(peerId);
+    if (entry.makingOffer || entry.pc.signalingState !== 'stable') return;
+    entry.makingOffer = true;
+    try {
+      const offer = await entry.pc.createOffer();
+      if (entry.pc.signalingState !== 'stable') return;
+      await entry.pc.setLocalDescription(offer);
+      if (entry.pc.localDescription) {
+        sendSignal(peerId, { type: 'offer', sdp: entry.pc.localDescription.toJSON() });
+      }
+    } catch (err) {
+      console.warn('Voice offer failed:', err);
+    } finally {
+      entry.makingOffer = false;
+    }
+  }, [createPeer, sendSignal]);
+
   const handleSignal = useCallback(async (fromId: string, signal: VoiceSignalPayload) => {
-    if (!voiceJoinedRef.current) return;
+    if (!voiceJoinedRef.current || !fromId) return;
     const entry = createPeer(fromId);
     const { pc } = entry;
+    const polite = Boolean(selfIdRef.current && selfIdRef.current > fromId);
 
     try {
       if (signal.type === 'offer' && signal.sdp) {
+        const offerCollision = entry.makingOffer || pc.signalingState !== 'stable';
+        entry.ignoreOffer = !polite && offerCollision;
+        if (entry.ignoreOffer) return;
+
+        if (offerCollision && polite) {
+          await pc.setLocalDescription({ type: 'rollback' });
+        }
         await pc.setRemoteDescription(new RTCSessionDescription(signal.sdp));
         for (const cand of entry.pendingCandidates) {
           await pc.addIceCandidate(new RTCIceCandidate(cand));
@@ -180,21 +287,30 @@ export const useVoiceChat = (
         entry.pendingCandidates = [];
         const answer = await pc.createAnswer();
         await pc.setLocalDescription(answer);
-        sendSignal(fromId, { type: 'answer', sdp: pc.localDescription!.toJSON() });
-      } else if (signal.type === 'answer' && signal.sdp) {
-        await pc.setRemoteDescription(new RTCSessionDescription(signal.sdp));
-        for (const cand of entry.pendingCandidates) {
-          await pc.addIceCandidate(new RTCIceCandidate(cand));
+        if (pc.localDescription) {
+          sendSignal(fromId, { type: 'answer', sdp: pc.localDescription.toJSON() });
         }
-        entry.pendingCandidates = [];
+      } else if (signal.type === 'answer' && signal.sdp) {
+        if (pc.signalingState === 'have-local-offer') {
+          await pc.setRemoteDescription(new RTCSessionDescription(signal.sdp));
+          for (const cand of entry.pendingCandidates) {
+            await pc.addIceCandidate(new RTCIceCandidate(cand));
+          }
+          entry.pendingCandidates = [];
+        }
       } else if (signal.type === 'candidate' && signal.candidate) {
         if (pc.remoteDescription) {
-          await pc.addIceCandidate(new RTCIceCandidate(signal.candidate));
+          try {
+            await pc.addIceCandidate(new RTCIceCandidate(signal.candidate));
+          } catch (err) {
+            if (!entry.ignoreOffer) throw err;
+          }
         } else {
           entry.pendingCandidates.push(signal.candidate);
         }
       }
-    } catch {
+    } catch (err) {
+      console.warn('Voice signaling error:', err);
     }
   }, [createPeer, sendSignal]);
 
@@ -205,20 +321,34 @@ export const useVoiceChat = (
       return;
     }
 
+    let stream: MediaStream;
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({
-        audio: {
-          echoCancellation: true,
-          noiseSuppression: true,
-          autoGainControl: true
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({
+          audio: {
+            echoCancellation: true,
+            noiseSuppression: true,
+            autoGainControl: true
+          }
+        });
+      } catch (constraintErr) {
+        if (constraintErr instanceof DOMException && constraintErr.name === 'OverconstrainedError') {
+          stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+        } else {
+          throw constraintErr;
         }
-      });
+      }
+    } catch (err) {
+      onError(describeMicError(err));
+      return;
+    }
 
-      stream.getAudioTracks().forEach((t) => {
-        t.enabled = false;
-      });
-      localStreamRef.current = stream;
+    stream.getAudioTracks().forEach((t) => {
+      t.enabled = false;
+    });
+    localStreamRef.current = stream;
 
+    try {
       const AudioContextCtor = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
       if (!audioCtxRef.current && AudioContextCtor) {
         audioCtxRef.current = new AudioContextCtor();
@@ -233,22 +363,28 @@ export const useVoiceChat = (
         source.connect(analyser);
         localAnalyserRef.current = { analyser, source };
       }
-
-      setManualMuted(true);
-      setPttActive(false);
-      setVoiceJoined(true);
-      setConnectionQuality('good');
-      sendVoiceState(true, true);
     } catch {
-      onError('Microphone permission denied');
+      // Speaking-level metering is optional; voice playback/transmission still works
     }
+
+    voiceJoinedRef.current = true;
+    effectiveMutedRef.current = true;
+    setManualMuted(true);
+    setPttActive(false);
+    setVoiceJoined(true);
+    setConnectionQuality('good');
+    sendVoiceState(true, true);
   }, [onError, sendVoiceState]);
 
   const leaveVoice = useCallback(() => {
+    voiceJoinedRef.current = false;
+    effectiveMutedRef.current = true;
+    autoplayBlockedRef.current = false;
     Array.from(peersRef.current.keys()).forEach(cleanupPeer);
     try {
       localAnalyserRef.current?.source.disconnect();
     } catch {
+      // Ignore disconnect errors on cleanup
     }
     localAnalyserRef.current = null;
     if (localStreamRef.current) {
@@ -264,8 +400,23 @@ export const useVoiceChat = (
   }, [cleanupPeer, sendVoiceState]);
 
   const toggleMute = useCallback(() => {
+    retryBlockedPlayback();
     setManualMuted((prev) => !prev);
-  }, []);
+  }, [retryBlockedPlayback]);
+
+  // Re-announce voice state and clear stale peers whenever a WebSocket reconnect issues a new selfId
+  useEffect(() => {
+    selfIdRef.current = selfId;
+    if (prevSelfIdRef.current !== selfId) {
+      prevSelfIdRef.current = selfId;
+      if (voiceJoinedRef.current) {
+        Array.from(peersRef.current.keys()).forEach(cleanupPeer);
+        if (selfId) {
+          sendVoiceState(true, effectiveMutedRef.current);
+        }
+      }
+    }
+  }, [selfId, cleanupPeer, sendVoiceState]);
 
   useEffect(() => {
     if (!voiceJoined || !selfId) return;
@@ -282,19 +433,10 @@ export const useVoiceChat = (
 
     for (const peerId of voicePeers) {
       if (!peersRef.current.has(peerId) && selfId < peerId) {
-        const entry = createPeer(peerId);
-        entry.pc.createOffer()
-          .then((offer) => entry.pc.setLocalDescription(offer))
-          .then(() => {
-            if (entry.pc.localDescription) {
-              sendSignal(peerId, { type: 'offer', sdp: entry.pc.localDescription.toJSON() });
-            }
-          })
-          .catch(() => {
-          });
+        sendOfferToPeer(peerId);
       }
     }
-  }, [voiceJoined, selfId, activeUsers, cleanupPeer, createPeer, sendSignal]);
+  }, [voiceJoined, selfId, activeUsers, cleanupPeer, sendOfferToPeer]);
 
   useEffect(() => {
     if (!voiceJoined) return;
@@ -363,6 +505,7 @@ export const useVoiceChat = (
             }
           });
         } catch {
+          // Ignore transient WebRTC getStats errors
         }
       }
       setConnectionQuality(worst);
@@ -388,16 +531,22 @@ export const useVoiceChat = (
           else if (!isTextTarget(e.target) && (e.target as HTMLElement)?.tagName !== 'BUTTON') e.preventDefault();
           setPttActive(true);
         }
+      } else if (e.altKey && e.code === 'KeyV' && !e.repeat) {
+        e.preventDefault();
+        setPttActive(true);
+      } else if (e.altKey && e.code === 'KeyM' && !e.repeat) {
+        e.preventDefault();
+        setManualMuted((prev) => !prev);
       }
     };
 
     const onKeyUp = (e: KeyboardEvent) => {
-      if (e.code === 'Space') {
-        setPttActive(false);
+      if (e.code === 'Space' || e.code === 'KeyV') {
+        setPttActive((prev) => (prev ? false : prev));
       }
     };
 
-    const onBlur = () => setPttActive(false);
+    const onBlur = () => setPttActive((prev) => (prev ? false : prev));
 
     window.addEventListener('keydown', onKeyDown);
     window.addEventListener('keyup', onKeyUp);
@@ -410,10 +559,12 @@ export const useVoiceChat = (
   }, [voiceJoined]);
 
   useEffect(() => {
+    const peers = peersRef.current;
     return () => {
-      Array.from(peersRef.current.keys()).forEach(cleanupPeer);
+      Array.from(peers.keys()).forEach(cleanupPeer);
       if (localStreamRef.current) {
         localStreamRef.current.getTracks().forEach((t) => t.stop());
+        localStreamRef.current = null;
       }
     };
   }, [cleanupPeer]);
