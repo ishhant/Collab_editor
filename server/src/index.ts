@@ -2504,6 +2504,171 @@ app.put('/api/room/:roomId/files/bulk-replace', requireAuth, async (req: Authent
   }
 });
 
+app.put('/api/room/:roomId/files/bridge-sync', requireAuth, async (req: AuthenticatedRequest, res) => {
+  try {
+    const roomId = Array.isArray(req.params.roomId) ? req.params.roomId[0] : req.params.roomId;
+    const replaceAll = Boolean(req.body?.replaceAll);
+    const rawUpserts = Array.isArray(req.body?.upserts) ? req.body.upserts : [];
+    const rawDeletes = Array.isArray(req.body?.deletes) ? req.body.deletes : [];
+
+    const room = await RoomModel.findOne({ roomId });
+    if (!room) {
+      res.status(404).json({ error: 'Workspace not found' });
+      return;
+    }
+
+    const access = getUserRoomAccess(room, req.user!);
+    if (!access.allowed || access.role !== 'editor') {
+      res.status(403).json({ error: 'You have view-only access in this workspace' });
+      return;
+    }
+
+    const sanitizeRelativePath = (value: unknown): string | null => {
+      if (typeof value !== 'string') return null;
+      const normalized = value.trim().replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+      if (!normalized) return null;
+      const segments = normalized.split('/');
+      if (segments.some((seg) => !seg || seg === '.' || seg === '..')) return null;
+      return normalized;
+    };
+
+    const existingByKey = new Map<string, { id: string; name: string; type: 'file' | 'folder'; language: string; content: string }>();
+    const currentFiles = room.files.map((f) => {
+      const plain = {
+        id: f.id,
+        name: f.name,
+        type: (f.type === 'folder' ? 'folder' : 'file') as 'file' | 'folder',
+        language: f.language || 'text',
+        content: typeof f.content === 'string' ? f.content : ''
+      };
+      existingByKey.set(`${plain.type}:${plain.name.toLowerCase()}`, plain);
+      return plain;
+    });
+
+    let nextFiles: Array<{ id: string; name: string; type: 'file' | 'folder'; language: string; content: string }>;
+    let createdCount = 0;
+    let updatedCount = 0;
+    let deletedCount = 0;
+
+    if (replaceAll) {
+      const seenKeys = new Set<string>();
+      nextFiles = [];
+      for (const item of rawUpserts) {
+        if (!item) continue;
+        const cleanPath = sanitizeRelativePath(item.name);
+        if (!cleanPath) continue;
+        const itemType: 'file' | 'folder' = item.type === 'folder' ? 'folder' : 'file';
+        const key = `${itemType}:${cleanPath.toLowerCase()}`;
+        if (seenKeys.has(key)) continue;
+        seenKeys.add(key);
+
+        const content = itemType === 'folder' || typeof item.content !== 'string' ? '' : item.content;
+        const existing = existingByKey.get(key);
+        if (existing) {
+          updatedCount += 1;
+        } else {
+          createdCount += 1;
+        }
+        nextFiles.push({
+          id: existing ? existing.id : crypto.randomUUID(),
+          name: cleanPath,
+          type: itemType,
+          language: itemType === 'folder' ? 'text' : detectLanguage(cleanPath),
+          content
+        });
+      }
+      deletedCount = currentFiles.filter((f) => !seenKeys.has(`${f.type}:${f.name.toLowerCase()}`)).length;
+    } else {
+      const deletePaths = new Set<string>();
+      for (const d of rawDeletes) {
+        const cleanDel = sanitizeRelativePath(d);
+        if (cleanDel) deletePaths.add(cleanDel.toLowerCase());
+      }
+
+      nextFiles = currentFiles.filter((f) => {
+        const lower = f.name.toLowerCase();
+        for (const delPath of deletePaths) {
+          if (lower === delPath || lower.startsWith(`${delPath}/`)) {
+            deletedCount += 1;
+            return false;
+          }
+        }
+        return true;
+      });
+
+      const nextByKey = new Map<string, { id: string; name: string; type: 'file' | 'folder'; language: string; content: string }>();
+      for (const f of nextFiles) {
+        nextByKey.set(`${f.type}:${f.name.toLowerCase()}`, f);
+      }
+
+      for (const item of rawUpserts) {
+        if (!item) continue;
+        const cleanPath = sanitizeRelativePath(item.name);
+        if (!cleanPath) continue;
+        const itemType: 'file' | 'folder' = item.type === 'folder' ? 'folder' : 'file';
+        const content = itemType === 'folder' || typeof item.content !== 'string' ? '' : item.content;
+        const key = `${itemType}:${cleanPath.toLowerCase()}`;
+        const existing = nextByKey.get(key);
+        if (existing) {
+          if (itemType === 'file' && existing.content !== content) {
+            existing.content = content;
+            updatedCount += 1;
+          }
+          existing.name = cleanPath;
+          existing.language = itemType === 'folder' ? 'text' : detectLanguage(cleanPath);
+        } else {
+          const created = {
+            id: crypto.randomUUID(),
+            name: cleanPath,
+            type: itemType,
+            language: itemType === 'folder' ? 'text' : detectLanguage(cleanPath),
+            content
+          };
+          nextFiles.push(created);
+          nextByKey.set(key, created);
+          createdCount += 1;
+        }
+      }
+    }
+
+    const nextTotalBytes = getRoomTotalBytes(nextFiles);
+    const ownerId = getRoomCreatorId(room.createdBy) || req.user!.userId;
+    const ownerQuota = await ensureUserReferralAndLimit(ownerId);
+    const syncLimitErr = await checkWorkspaceImportLimits(
+      ownerId,
+      roomId,
+      nextTotalBytes,
+      ownerQuota.isPlus,
+      ownerQuota.limits
+    );
+    if (syncLimitErr) {
+      res.status(413).json({ error: syncLimitErr });
+      return;
+    }
+
+    pendingSaves.forEach((entry, saveKey) => {
+      if (entry.roomId === roomId) {
+        clearTimeout(entry.timer);
+        pendingSaves.delete(saveKey);
+      }
+    });
+
+    room.lastEditedAt = new Date();
+    room.set('files', nextFiles);
+    await room.save();
+
+    broadcastFilesSync(roomId, room.files);
+    res.json({
+      files: room.files,
+      applied: { created: createdCount, updated: updatedCount, deleted: deletedCount },
+      totalBytes: nextTotalBytes
+    });
+  } catch (error) {
+    console.error('Local bridge sync error:', error);
+    res.status(500).json({ error: 'Failed to sync local folder changes' });
+  }
+});
+
 app.delete('/api/room/:roomId/files/:fileId', requireAuth, async (req: AuthenticatedRequest, res) => {
   try {
     const roomId = Array.isArray(req.params.roomId) ? req.params.roomId[0] : req.params.roomId;

@@ -390,3 +390,23 @@ export const GithubIcon = ({ size = 16, color = 'currentColor', style }: IconPro
     <path d="M9 18c-4.51 2-5-2-7-2" />
   </svg>
 );
+
+export const LinkIcon = ({ size = 16, color = 'currentColor', style }: IconProps) => (
+  <svg {...baseProps(size, color, style)}>
+    <path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71" />
+    <path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71" />
+  </svg>
+);
+
+export const PauseIcon = ({ size = 16, color = 'currentColor', style }: IconProps) => (
+  <svg {...baseProps(size, color, style)}>
+    <rect x="6" y="4" width="4" height="16" rx="1" />
+    <rect x="14" y="4" width="4" height="16" rx="1" />
+  </svg>
+);
+
+export const PlayIcon = ({ size = 16, color = 'currentColor', style }: IconProps) => (
+  <svg {...baseProps(size, color, style)}>
+    <polygon points="5 3 19 12 5 21 5 3" />
+  </svg>
+);

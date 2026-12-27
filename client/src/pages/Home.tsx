@@ -14,6 +14,14 @@ import { ThemeModeToggle } from '../components/ThemeModeToggle';
 import { useToast } from '../components/Toast';
 import { formatBytes, formatRelativeTime } from '../utils/format';
 import {
+  isLocalBridgeSupported,
+  pickLocalDirectory,
+  ensureDirectoryPermission,
+  scanLocalDirectory,
+  setPendingRoomBridge
+} from '../utils/localBridge';
+import type { LocalDirectoryHandle, LocalBridgeCacheEntry } from '../utils/localBridge';
+import {
   BrandMark,
   PlusIcon,
   CopyIcon,
@@ -35,7 +43,8 @@ import {
   AlertCircleIcon,
   FolderIcon,
   UsersIcon,
-  CompassIcon
+  CompassIcon,
+  LinkIcon
 } from '../components/Icons';
 
 interface WorkspaceSummary {
@@ -188,6 +197,7 @@ const TemplateIcon = ({ id }: { id: string }) => {
   if (id === 'web') return <LayersIcon size={16} color={color} />;
   if (id === 'python') return <TerminalIcon size={16} color={color} />;
   if (id === 'github') return <GitBranchIcon size={16} color={color} />;
+  if (id === 'local') return <LinkIcon size={16} color={color} />;
   return <FileIcon size={16} color={color} />;
 };
 
@@ -271,7 +281,7 @@ export const Home = () => {
   const [showJoinModal, setShowJoinModal] = useState(false);
 
   const [showCreateModal, setShowCreateModal] = useState(false);
-  const [createMode, setCreateMode] = useState<'empty' | 'github' | 'zip'>('empty');
+  const [createMode, setCreateMode] = useState<'empty' | 'github' | 'zip' | 'local'>('empty');
   const [selectedTemplateId, setSelectedTemplateId] = useState<string>('blank');
   const [workspaceName, setWorkspaceName] = useState('');
   const [nameTouched, setNameTouched] = useState(false);
@@ -285,6 +295,15 @@ export const Home = () => {
   const [zipSkippedCount, setZipSkippedCount] = useState(0);
   const [zipFileName, setZipFileName] = useState('');
   const [isZipDragOver, setIsZipDragOver] = useState(false);
+
+  const [localFolderHandle, setLocalFolderHandle] = useState<LocalDirectoryHandle | null>(null);
+  const [localFolderName, setLocalFolderName] = useState('');
+  const [localFiles, setLocalFiles] = useState<Array<{ name: string; type: 'file' | 'folder'; content: string }>>([]);
+  const [localBridgeCache, setLocalBridgeCache] = useState<Map<string, LocalBridgeCacheEntry>>(() => new Map());
+  const [localTotalBytes, setLocalTotalBytes] = useState(0);
+  const [localSkippedCount, setLocalSkippedCount] = useState(0);
+  const [localTwoWay, setLocalTwoWay] = useState(true);
+  const [isScanningLocal, setIsScanningLocal] = useState(false);
 
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [openRowMenuId, setOpenRowMenuId] = useState<string | null>(null);
@@ -604,7 +623,7 @@ export const Home = () => {
 
   const showRequiredNameError = createMode !== 'github' && !workspaceName.trim() && (nameTouched || submitAttempted);
 
-  const openCreateModal = (mode: 'empty' | 'github' | 'zip' = 'empty', templateId = 'blank') => {
+  const openCreateModal = (mode: 'empty' | 'github' | 'zip' | 'local' = 'empty', templateId = 'blank') => {
     if (isLimitReached || creationBlocked) return;
     setModalError('');
     setWorkspaceName('');
@@ -617,6 +636,14 @@ export const Home = () => {
     setZipSkippedCount(0);
     setZipFileName('');
     setIsZipDragOver(false);
+    setLocalFolderHandle(null);
+    setLocalFolderName('');
+    setLocalFiles([]);
+    setLocalBridgeCache(new Map());
+    setLocalTotalBytes(0);
+    setLocalSkippedCount(0);
+    setLocalTwoWay(true);
+    setIsScanningLocal(false);
     setGithubUrlInput('');
     setRepoSearch('');
     setSelectedRepo('');
@@ -735,6 +762,55 @@ export const Home = () => {
     }
   };
 
+  const handleLocalFolderSelect = async () => {
+    if (!isLocalBridgeSupported()) {
+      setModalError('Local Folder Bridge requires a Chromium browser (Chrome, Edge, or Brave).');
+      return;
+    }
+    setModalError('');
+    try {
+      const handle = await pickLocalDirectory(localTwoWay ? 'readwrite' : 'read');
+      const allowed = await ensureDirectoryPermission(handle, localTwoWay ? 'readwrite' : 'read');
+      if (!allowed) {
+        setModalError('Permission is required to access the selected folder.');
+        return;
+      }
+      setIsScanningLocal(true);
+      const { entries, nextCache, skippedCount, totalBytes } = await scanLocalDirectory(handle, new Map());
+      setLocalFolderHandle(handle);
+      setLocalFolderName(handle.name);
+      setLocalBridgeCache(nextCache);
+      setLocalFiles(entries.map((e) => ({ name: e.name, type: e.type, content: e.content })));
+      setLocalTotalBytes(totalBytes);
+      setLocalSkippedCount(skippedCount);
+      if (!workspaceName.trim()) {
+        const clean = handle.name.replace(/[^a-zA-Z0-9-_ ]/g, '-').slice(0, 40);
+        setWorkspaceName(clean || 'local-workspace');
+      }
+      if (totalBytes > remainingStorageBytes) {
+        setModalError(`Selected folder (${formatBytes(totalBytes)}) exceeds your remaining ${isPlus ? 'Plus' : 'Free'} plan storage (${formatBytes(remainingStorageBytes)} left of ${totalStorageMb} MB).`);
+      }
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') return;
+      setModalError(err instanceof Error ? err.message : 'Failed to open local folder.');
+    } finally {
+      setIsScanningLocal(false);
+    }
+  };
+
+  const handleToggleModalTwoWay = async () => {
+    const next = !localTwoWay;
+    if (next && localFolderHandle) {
+      const granted = await ensureDirectoryPermission(localFolderHandle, 'readwrite');
+      if (!granted) {
+        setModalError('Write permission was denied. Keeping one-way read-only watch.');
+        return;
+      }
+    }
+    setModalError('');
+    setLocalTwoWay(next);
+  };
+
   const handleCreateWorkspace = async () => {
     setSubmitAttempted(true);
     const err = validateWorkspaceName(workspaceName, true);
@@ -743,13 +819,19 @@ export const Home = () => {
       return;
     }
     if (!token || isCreating || isLimitReached) return;
+    if (createMode === 'local' && !localFolderHandle) {
+      setModalError('Select a local folder from your PC first.');
+      return;
+    }
 
     setIsCreating(true);
     setModalError('');
 
     const payloadFiles = createMode === 'zip'
       ? zipFiles
-      : (TEMPLATES.find((t) => t.id === selectedTemplateId)?.files || []);
+      : createMode === 'local'
+        ? localFiles
+        : (TEMPLATES.find((t) => t.id === selectedTemplateId)?.files || []);
 
     try {
       const res = await fetch(`${API_URL}/api/rooms`, {
@@ -761,7 +843,7 @@ export const Home = () => {
         body: JSON.stringify({
           name: workspaceName.trim(),
           files: payloadFiles,
-          source: createMode === 'zip' ? 'zip' : 'template'
+          source: createMode === 'zip' ? 'zip' : createMode === 'local' ? 'local-bridge' : 'template'
         })
       });
 
@@ -770,10 +852,20 @@ export const Home = () => {
         throw new Error(data.error || 'Failed to create workspace');
       }
 
+      if (createMode === 'local' && localFolderHandle) {
+        setPendingRoomBridge(data.room.roomId, {
+          handle: localFolderHandle,
+          twoWay: localTwoWay,
+          cache: localBridgeCache,
+          syncedCount: localFiles.filter((f) => f.type !== 'folder').length,
+          skippedCount: localSkippedCount
+        });
+      }
+
       setWorkspaces(prev => [data.room, ...prev]);
       setTotalStorageBytes(prev => prev + (data.room.totalBytes || 0));
       setShowCreateModal(false);
-      showToast('Workspace created');
+      showToast(createMode === 'local' ? `Workspace linked to "${localFolderName}"` : 'Workspace created');
       navigate(`/workspace/${data.room.roomId}`, { state: { roomName: data.room.name, shareCode: data.room.shareCode } });
     } catch (e) {
       setModalError(e instanceof Error ? e.message : 'Failed to create workspace');
@@ -1889,11 +1981,12 @@ export const Home = () => {
                             { id: 'blank', mode: 'empty' as const, title: 'Blank workspace', desc: 'Empty workspace' },
                             { id: 'react', mode: 'empty' as const, title: 'React + Vite', desc: 'React app with Vite' },
                             { id: 'web', mode: 'empty' as const, title: 'HTML, CSS & JS', desc: 'HTML, CSS and JavaScript' },
-                            { id: 'github', mode: 'github' as const, title: 'Import from GitHub', desc: 'Clone a repository' }
+                            { id: 'github', mode: 'github' as const, title: 'Import from GitHub', desc: 'Clone a repository' },
+                            { id: 'local', mode: 'local' as const, title: 'Connect local folder', desc: 'Sync edits with your PC' }
                           ].map((card) => (
                             <button
                               key={card.id}
-                              onClick={() => openCreateModal(card.mode, card.id === 'github' ? 'blank' : card.id)}
+                              onClick={() => openCreateModal(card.mode, card.id === 'github' || card.id === 'local' ? 'blank' : card.id)}
                               className="cs-card cs-card-interactive"
                               style={{
                                 padding: '14px 16px',
@@ -2325,6 +2418,7 @@ export const Home = () => {
 
               <div style={{
                 display: 'inline-flex',
+                flexWrap: 'wrap',
                 alignSelf: 'flex-start',
                 backgroundColor: 'var(--surface-muted)',
                 border: '1px solid var(--border)',
@@ -2334,8 +2428,9 @@ export const Home = () => {
               }}>
                 {([
                   { id: 'empty', label: 'Template' },
-                  { id: 'github', label: 'Import from GitHub' },
-                  { id: 'zip', label: 'Upload ZIP' }
+                  { id: 'github', label: 'GitHub' },
+                  { id: 'zip', label: 'Upload ZIP' },
+                  { id: 'local', label: 'Local folder' }
                 ] as const).map((tab) => (
                   <button
                     key={tab.id}
@@ -2534,6 +2629,87 @@ export const Home = () => {
                     id="zip-workspace-name"
                     type="text"
                     placeholder="e.g. my-uploaded-project"
+                    value={workspaceName ?? ''}
+                    onBlur={() => setNameTouched(true)}
+                    onChange={(e) => {
+                      setWorkspaceName(e.target.value);
+                      setModalError('');
+                    }}
+                    className="cs-input"
+                    style={{
+                      width: '100%',
+                      height: '38px',
+                      padding: '0 12px',
+                      fontSize: '14px',
+                      borderColor: (nameValidationError || showRequiredNameError) ? 'var(--danger-dot)' : undefined
+                    }}
+                  />
+                  {(nameValidationError || showRequiredNameError) && (
+                    <span style={{ fontSize: '12px', color: 'var(--danger-text)' }}>
+                      {nameValidationError || 'Workspace name is required'}
+                    </span>
+                  )}
+                </div>
+              </div>
+            ) : createMode === 'local' ? (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: '14px' }}>
+                {!isLocalBridgeSupported() ? (
+                  <div className="cs-callout-warning" style={{ padding: '12px 14px', borderRadius: '6px', fontSize: '12.5px', lineHeight: 1.5 }}>
+                    Local Folder Bridge requires a Chromium browser such as Chrome, Edge, or Brave.
+                  </div>
+                ) : (
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
+                    <span style={{ fontSize: '13px', fontWeight: 500, color: 'var(--text)' }}>PC folder</span>
+                    <button
+                      type="button"
+                      onClick={handleLocalFolderSelect}
+                      disabled={isScanningLocal}
+                      className="cs-dropzone"
+                    >
+                      <LinkIcon size={18} color="var(--text-secondary)" />
+                      <span style={{ fontSize: '13px', fontWeight: 500, color: 'var(--text)' }}>
+                        {isScanningLocal
+                          ? 'Scanning folder...'
+                          : localFolderName
+                            ? localFolderName
+                            : 'Select a project folder from your PC'}
+                      </span>
+                      <span style={{ fontSize: '12px', color: 'var(--text-muted)' }}>
+                        {localFolderName
+                          ? `${localFiles.filter((f) => f.type === 'file').length} files · ${formatBytes(localTotalBytes)}${localSkippedCount > 0 ? ` (${localSkippedCount} ignored/binary skipped)` : ''} · Click to switch folder`
+                          : `Live watch skips node_modules, .git, and binaries · up to ${formatBytes(remainingStorageBytes)} remaining.`}
+                      </span>
+                    </button>
+                  </div>
+                )}
+
+                <label style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: '8px',
+                  fontSize: '12.5px',
+                  color: 'var(--text-secondary)',
+                  cursor: 'pointer',
+                  userSelect: 'none'
+                }}>
+                  <input
+                    type="checkbox"
+                    checked={localTwoWay}
+                    onChange={handleToggleModalTwoWay}
+                    className="cs-checkbox"
+                  />
+                  <span>Two-way sync (save edits, new files & deletes back to your PC)</span>
+                </label>
+
+                <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
+                  <label htmlFor="local-workspace-name" style={{ fontSize: '13px', fontWeight: 500, color: 'var(--text)' }}>
+                    Workspace name
+                  </label>
+                  <input
+                    key="name-local"
+                    id="local-workspace-name"
+                    type="text"
+                    placeholder="e.g. my-local-project"
                     value={workspaceName ?? ''}
                     onBlur={() => setNameTouched(true)}
                     onChange={(e) => {
@@ -2947,16 +3123,25 @@ export const Home = () => {
                   onClick={handleCreateWorkspace}
                   disabled={
                     isCreating ||
+                    isScanningLocal ||
                     Boolean(validateWorkspaceName(workspaceName, true)) ||
                     (createMode === 'zip' && (
                       zipFiles.length === 0 ||
                       zipTotalBytes > remainingStorageBytes
+                    )) ||
+                    (createMode === 'local' && (
+                      !localFolderHandle ||
+                      localTotalBytes > remainingStorageBytes
                     ))
                   }
                   className="cs-btn-primary"
                   style={{ height: '36px', padding: '0 16px', fontSize: '13px' }}
                 >
-                  {isCreating ? 'Creating...' : 'Create workspace'}
+                  {isCreating
+                    ? 'Creating...'
+                    : createMode === 'local'
+                      ? 'Create & connect folder'
+                      : 'Create workspace'}
                 </button>
               ) : (githubConnected && !githubExpired && !reposNeedsReconnect) ? (
                 <button

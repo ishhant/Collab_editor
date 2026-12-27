@@ -5,8 +5,20 @@ import JSZip from 'jszip';
 import { Navbar } from '../components/Navbar';
 import type { SwitcherWorkspaceItem } from '../components/Navbar';
 import { Sidebar } from '../components/Sidebar';
-import type { FileItem, EditorSettings, GitStatusData } from '../components/Sidebar';
+import type { FileItem, EditorSettings, GitStatusData, LocalBridgeState } from '../components/Sidebar';
 import { formatBytes } from '../utils/format';
+import {
+  isLocalBridgeSupported,
+  pickLocalDirectory,
+  ensureDirectoryPermission,
+  scanLocalDirectory,
+  writeLocalFile,
+  ensureLocalFolder,
+  deleteLocalPath,
+  renameLocalPath,
+  consumePendingRoomBridge
+} from '../utils/localBridge';
+import type { LocalDirectoryHandle, LocalBridgeCacheEntry } from '../utils/localBridge';
 import { Editor } from '../components/Editor';
 import { ConfirmModal } from '../components/ConfirmModal';
 import { OnboardingTour } from '../components/OnboardingTour';
@@ -32,7 +44,8 @@ import {
   CodeIcon,
   ArrowLeftIcon,
   ArrowRightIcon,
-  ChevronDownIcon
+  ChevronDownIcon,
+  LinkIcon
 } from '../components/Icons';
 
 const BINARY_PREVIEW_EXTS = new Set([
@@ -220,6 +233,20 @@ export const Room = () => {
   const [markdownPreview, setMarkdownPreview] = useState<boolean>(false);
   const [showTabsMenu, setShowTabsMenu] = useState<boolean>(false);
   const [tabContextMenu, setTabContextMenu] = useState<{ x: number; y: number; fileId: string } | null>(null);
+  const [pendingBridgeModal, setPendingBridgeModal] = useState<{ folderName: string } | null>(null);
+  const [localBridge, setLocalBridge] = useState<LocalBridgeState>(() => ({
+    supported: isLocalBridgeSupported(),
+    connected: false,
+    folderName: '',
+    watching: false,
+    twoWay: false,
+    syncing: false,
+    syncedCount: 0,
+    skippedCount: 0,
+    lastSyncedAt: '',
+    lastChangeLabel: '',
+    error: ''
+  }));
 
   const [activeUsers, setActiveUsers] = useState<ActiveUser[]>([]);
   const [presenceLoaded, setPresenceLoaded] = useState<boolean>(false);
@@ -253,6 +280,18 @@ export const Room = () => {
   const typingTimersRef = useRef<Record<string, ReturnType<typeof setTimeout>>>({});
   const lastTypingEmitRef = useRef<number>(0);
   const tabMenuRef = useRef<HTMLDivElement | null>(null);
+  const filesRef = useRef<FileItem[]>(files);
+  filesRef.current = files;
+  const openTabIdsRef = useRef<string[]>(openTabIds);
+  openTabIdsRef.current = openTabIds;
+  const bridgeHandleRef = useRef<LocalDirectoryHandle | null>(null);
+  const bridgeCacheRef = useRef<Map<string, LocalBridgeCacheEntry>>(new Map());
+  const bridgeSyncInFlightRef = useRef<boolean>(false);
+  const bridgeTwoWayRef = useRef<boolean>(false);
+  bridgeTwoWayRef.current = localBridge.twoWay;
+  const suppressedLocalWriteRef = useRef<Map<string, number>>(new Map());
+  const localWriteDebounceRef = useRef<Record<string, ReturnType<typeof setTimeout>>>({});
+  const pendingBridgeHandleRef = useRef<LocalDirectoryHandle | null>(null);
   const hasGoogleClientId = Boolean(import.meta.env.VITE_GOOGLE_CLIENT_ID);
 
   const voice = useVoiceChat(
@@ -450,6 +489,28 @@ export const Room = () => {
         const loadedFiles: FileItem[] = data.files || [];
         setFiles(loadedFiles);
 
+        if (data.userRole !== 'viewer' && roomId) {
+          const pendingBridge = consumePendingRoomBridge(roomId);
+          if (pendingBridge) {
+            bridgeHandleRef.current = pendingBridge.handle;
+            bridgeCacheRef.current = pendingBridge.cache;
+            suppressedLocalWriteRef.current.clear();
+            setLocalBridge({
+              supported: isLocalBridgeSupported(),
+              connected: true,
+              folderName: pendingBridge.handle.name,
+              watching: true,
+              twoWay: pendingBridge.twoWay,
+              syncing: false,
+              syncedCount: pendingBridge.syncedCount,
+              skippedCount: pendingBridge.skippedCount,
+              lastSyncedAt: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }),
+              lastChangeLabel: pendingBridge.twoWay ? 'Two-way sync active' : 'Live watch active',
+              error: ''
+            });
+          }
+        }
+
         const validFileIds = new Set(loadedFiles.filter((f) => f.type !== 'folder').map((f) => f.id));
         let restoredTabs: string[] = [];
         let restoredActive = '';
@@ -540,6 +601,23 @@ export const Room = () => {
             }
             return file;
           }));
+          if (bridgeTwoWayRef.current && bridgeHandleRef.current) {
+            const targetFile = filesRef.current.find((f) => f.id === data.fileId && f.type !== 'folder');
+            if (targetFile) {
+              const relPath = targetFile.name;
+              suppressedLocalWriteRef.current.set(relPath, Date.now());
+              writeLocalFile(bridgeHandleRef.current, relPath, data.content)
+                .then((stat) => {
+                  bridgeCacheRef.current.set(`file:${relPath}`, {
+                    type: 'file',
+                    lastModified: stat.lastModified,
+                    size: stat.size,
+                    content: data.content
+                  });
+                })
+                .catch(() => {});
+            }
+          }
         } else if (data.type === 'room_users') {
           setActiveUsers(Array.isArray(data.users) ? data.users : []);
           setPresenceLoaded(true);
@@ -675,7 +753,295 @@ export const Room = () => {
         }));
       }
     }
+
+    if (bridgeTwoWayRef.current && bridgeHandleRef.current) {
+      const targetHandle = bridgeHandleRef.current;
+      const targetPath = activeFile.name;
+      if (localWriteDebounceRef.current[targetPath]) {
+        clearTimeout(localWriteDebounceRef.current[targetPath]);
+      }
+      localWriteDebounceRef.current[targetPath] = setTimeout(() => {
+        suppressedLocalWriteRef.current.set(targetPath, Date.now());
+        writeLocalFile(targetHandle, targetPath, newContent)
+          .then((stat) => {
+            bridgeCacheRef.current.set(`file:${targetPath}`, {
+              type: 'file',
+              lastModified: stat.lastModified,
+              size: stat.size,
+              content: newContent
+            });
+          })
+          .catch(() => {});
+        delete localWriteDebounceRef.current[targetPath];
+      }, 350);
+    }
   }, [activeFile, userRole, roomId, user?.name]);
+
+  const runBridgeSync = useCallback(async (options?: { initialMode?: 'replace' | 'merge'; silent?: boolean }) => {
+    const handle = bridgeHandleRef.current;
+    if (!handle || !token || !roomId || userRole !== 'editor' || bridgeSyncInFlightRef.current) return;
+
+    bridgeSyncInFlightRef.current = true;
+    if (!options?.silent) {
+      setLocalBridge(prev => ({ ...prev, syncing: true, error: '' }));
+    }
+
+    try {
+      const prevCache = bridgeCacheRef.current;
+      const { entries, nextCache, skippedCount } = await scanLocalDirectory(handle, prevCache);
+      const isInitial = Boolean(options?.initialMode);
+      const now = Date.now();
+
+      const upserts: Array<{ name: string; type: 'file' | 'folder'; content?: string }> = [];
+      const deletes: string[] = [];
+
+      if (isInitial) {
+        for (const entry of entries) {
+          upserts.push({
+            name: entry.name,
+            type: entry.type,
+            content: entry.type === 'file' ? entry.content : ''
+          });
+        }
+      } else {
+        for (const entry of entries) {
+          const cacheKey = `${entry.type}:${entry.name}`;
+          const prev = prevCache.get(cacheKey);
+          const suppressedAt = suppressedLocalWriteRef.current.get(entry.name);
+          if (suppressedAt && now - suppressedAt < 2500) {
+            continue;
+          }
+          if (!prev) {
+            upserts.push({
+              name: entry.name,
+              type: entry.type,
+              content: entry.type === 'file' ? entry.content : ''
+            });
+          } else if (entry.type === 'file' && prev.content !== entry.content) {
+            upserts.push({
+              name: entry.name,
+              type: 'file',
+              content: entry.content
+            });
+          }
+        }
+
+        for (const [key, prev] of prevCache.entries()) {
+          if (!nextCache.has(key)) {
+            const path = key.slice(prev.type.length + 1);
+            deletes.push(path);
+          }
+        }
+      }
+
+      const fileCount = entries.filter((e) => e.type === 'file').length;
+      if (!isInitial && upserts.length === 0 && deletes.length === 0) {
+        bridgeCacheRef.current = nextCache;
+        setLocalBridge(prev => ({
+          ...prev,
+          syncing: false,
+          syncedCount: fileCount,
+          skippedCount,
+          error: ''
+        }));
+        return;
+      }
+
+      const res = await fetch(`${API_URL}/api/room/${roomId}/files/bridge-sync`, {
+        method: 'PUT',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`
+        },
+        body: JSON.stringify({
+          replaceAll: options?.initialMode === 'replace',
+          upserts,
+          deletes
+        })
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        throw new Error(data.error || 'Failed to sync local folder');
+      }
+
+      bridgeCacheRef.current = nextCache;
+      const syncedFiles: FileItem[] = data.files || [];
+      setFiles(syncedFiles);
+
+      if (openTabIdsRef.current.length === 0) {
+        const entryFile = pickEntryFile(syncedFiles);
+        if (entryFile) {
+          setOpenTabIds([entryFile.id]);
+          setActiveFileId(entryFile.id);
+        }
+      }
+
+      let changeLabel = '';
+      if (isInitial) {
+        changeLabel = `Synced ${fileCount} ${fileCount === 1 ? 'file' : 'files'}`;
+      } else if (upserts.length === 1 && deletes.length === 0) {
+        changeLabel = `Updated ${upserts[0].name}`;
+      } else if (deletes.length === 1 && upserts.length === 0) {
+        changeLabel = `Removed ${deletes[0]}`;
+      } else {
+        const totalOps = upserts.length + deletes.length;
+        changeLabel = `Synced ${totalOps} changes`;
+      }
+
+      const timeStr = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+      setLocalBridge(prev => ({
+        ...prev,
+        syncing: false,
+        syncedCount: fileCount,
+        skippedCount,
+        lastSyncedAt: timeStr,
+        lastChangeLabel: changeLabel,
+        error: ''
+      }));
+      fetchGitStatusRef.current?.();
+      if (isInitial) {
+        showToast(`Linked local folder "${handle.name}" (${fileCount} files)`);
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Local folder sync failed';
+      const permRevoked = err instanceof DOMException && err.name === 'NotAllowedError';
+      setLocalBridge(prev => ({
+        ...prev,
+        syncing: false,
+        watching: permRevoked ? false : prev.watching,
+        error: permRevoked ? 'Folder permission expired. Click Sync or reconnect.' : msg
+      }));
+      if (!options?.silent) {
+        showToast(msg, 'error');
+      }
+    } finally {
+      bridgeSyncInFlightRef.current = false;
+    }
+  }, [roomId, token, userRole, showToast]);
+
+  const activateLocalBridge = useCallback(async (handle: LocalDirectoryHandle, mode: 'replace' | 'merge') => {
+    bridgeHandleRef.current = handle;
+    bridgeCacheRef.current = new Map();
+    suppressedLocalWriteRef.current.clear();
+    setLocalBridge(prev => ({
+      ...prev,
+      connected: true,
+      folderName: handle.name,
+      watching: true,
+      twoWay: false,
+      syncing: true,
+      syncedCount: 0,
+      skippedCount: 0,
+      lastSyncedAt: '',
+      lastChangeLabel: '',
+      error: ''
+    }));
+    setRequestedSidebarTab({ tab: 'explorer', nonce: Date.now() });
+    await runBridgeSync({ initialMode: mode });
+  }, [runBridgeSync]);
+
+  const handleConnectLocalBridge = useCallback(async () => {
+    if (userRole !== 'editor') return;
+    if (!isLocalBridgeSupported()) {
+      showToast('Local Folder Bridge requires Chrome, Edge, or Brave.', 'error');
+      return;
+    }
+    try {
+      const handle = await pickLocalDirectory();
+      const allowed = await ensureDirectoryPermission(handle, 'read');
+      if (!allowed) {
+        showToast('Read permission is required to sync this folder', 'error');
+        return;
+      }
+      if (filesRef.current.length > 0) {
+        pendingBridgeHandleRef.current = handle;
+        setPendingBridgeModal({ folderName: handle.name });
+        return;
+      }
+      await activateLocalBridge(handle, 'replace');
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') return;
+      showToast(err instanceof Error ? err.message : 'Could not open local folder', 'error');
+    }
+  }, [userRole, activateLocalBridge, showToast]);
+
+  const handleConfirmBridgeConnect = async (mode: 'replace' | 'merge') => {
+    const handle = pendingBridgeHandleRef.current;
+    pendingBridgeHandleRef.current = null;
+    setPendingBridgeModal(null);
+    if (!handle) return;
+    await activateLocalBridge(handle, mode);
+  };
+
+  const handleToggleBridgeWatching = useCallback(() => {
+    setLocalBridge(prev => {
+      const nextWatching = !prev.watching;
+      if (nextWatching) {
+        setTimeout(() => runBridgeSync({ silent: true }), 0);
+      }
+      return { ...prev, watching: nextWatching, error: nextWatching ? '' : prev.error };
+    });
+  }, [runBridgeSync]);
+
+  const handleToggleBridgeTwoWay = useCallback(async () => {
+    const handle = bridgeHandleRef.current;
+    if (!handle) return;
+    if (localBridge.twoWay) {
+      setLocalBridge(prev => ({ ...prev, twoWay: false }));
+      showToast('Switched to read-only local watch');
+      return;
+    }
+    try {
+      const allowed = await ensureDirectoryPermission(handle, 'readwrite');
+      if (!allowed) {
+        showToast('Write permission denied — staying in read-only watch mode', 'error');
+        return;
+      }
+      setLocalBridge(prev => ({ ...prev, twoWay: true }));
+      showToast('Two-way sync enabled — collaborator edits save to disk');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Could not enable two-way sync', 'error');
+    }
+  }, [localBridge.twoWay, showToast]);
+
+  const handleDisconnectLocalBridge = useCallback(() => {
+    bridgeHandleRef.current = null;
+    bridgeCacheRef.current = new Map();
+    suppressedLocalWriteRef.current.clear();
+    Object.values(localWriteDebounceRef.current).forEach(clearTimeout);
+    localWriteDebounceRef.current = {};
+    setLocalBridge({
+      supported: isLocalBridgeSupported(),
+      connected: false,
+      folderName: '',
+      watching: false,
+      twoWay: false,
+      syncing: false,
+      syncedCount: 0,
+      skippedCount: 0,
+      lastSyncedAt: '',
+      lastChangeLabel: '',
+      error: ''
+    });
+    showToast('Local folder disconnected');
+  }, [showToast]);
+
+  useEffect(() => {
+    if (!localBridge.connected || !localBridge.watching || !token || !roomId || userRole !== 'editor') return;
+    const timer = setInterval(() => {
+      runBridgeSync({ silent: true });
+    }, 1500);
+    return () => clearInterval(timer);
+  }, [localBridge.connected, localBridge.watching, token, roomId, userRole, runBridgeSync]);
+
+  useEffect(() => {
+    return () => {
+      bridgeHandleRef.current = null;
+      bridgeCacheRef.current = new Map();
+      Object.values(localWriteDebounceRef.current).forEach(clearTimeout);
+      localWriteDebounceRef.current = {};
+    };
+  }, [roomId]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -760,6 +1126,34 @@ export const Room = () => {
       throw new Error(data.error || 'Failed to create item');
     }
     setFiles(data.files || []);
+    if (bridgeTwoWayRef.current && bridgeHandleRef.current && data.item?.name) {
+      const targetHandle = bridgeHandleRef.current;
+      const relPath = data.item.name;
+      suppressedLocalWriteRef.current.set(relPath, Date.now());
+      if (type === 'folder') {
+        ensureLocalFolder(targetHandle, relPath)
+          .then(() => {
+            bridgeCacheRef.current.set(`folder:${relPath}`, {
+              type: 'folder',
+              lastModified: 0,
+              size: 0,
+              content: ''
+            });
+          })
+          .catch(() => {});
+      } else {
+        writeLocalFile(targetHandle, relPath, content)
+          .then((stat) => {
+            bridgeCacheRef.current.set(`file:${relPath}`, {
+              type: 'file',
+              lastModified: stat.lastModified,
+              size: stat.size,
+              content
+            });
+          })
+          .catch(() => {});
+      }
+    }
     if (type === 'file' && data.item?.id) {
       setOpenTabIds(prev => (prev.includes(data.item.id) ? prev : [...prev, data.item.id]));
       setActiveFileId(data.item.id);
@@ -798,6 +1192,24 @@ export const Room = () => {
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Failed to replace');
       setFiles(data.files || []);
+      if (bridgeTwoWayRef.current && bridgeHandleRef.current) {
+        const targetHandle = bridgeHandleRef.current;
+        const updatedIds = new Set(updates.map((u) => u.id));
+        const replacedFiles: FileItem[] = (data.files || []).filter((f: FileItem) => updatedIds.has(f.id) && f.type !== 'folder');
+        for (const rf of replacedFiles) {
+          suppressedLocalWriteRef.current.set(rf.name, Date.now());
+          writeLocalFile(targetHandle, rf.name, rf.content || '')
+            .then((stat) => {
+              bridgeCacheRef.current.set(`file:${rf.name}`, {
+                type: 'file',
+                lastModified: stat.lastModified,
+                size: stat.size,
+                content: rf.content || ''
+              });
+            })
+            .catch(() => {});
+        }
+      }
       fetchGitStatus();
       showToast(`Updated ${updates.length} ${updates.length === 1 ? 'file' : 'files'}`);
     } catch (err) {
@@ -821,6 +1233,22 @@ export const Room = () => {
       }
       const updatedFiles: FileItem[] = data.files || [];
       setFiles(updatedFiles);
+      if (bridgeTwoWayRef.current && bridgeHandleRef.current) {
+        const targetHandle = bridgeHandleRef.current;
+        suppressedLocalWriteRef.current.set(target.name, Date.now());
+        if (target.type === 'folder') {
+          const prefix = `${target.name}/`;
+          for (const key of Array.from(bridgeCacheRef.current.keys())) {
+            const p = key.replace(/^(file|folder):/, '');
+            if (p === target.name || p.startsWith(prefix)) {
+              bridgeCacheRef.current.delete(key);
+            }
+          }
+        } else {
+          bridgeCacheRef.current.delete(`file:${target.name}`);
+        }
+        deleteLocalPath(targetHandle, target.name).catch(() => {});
+      }
       const validIds = new Set(updatedFiles.filter((f) => f.type !== 'folder').map((f) => f.id));
       const remainingTabs = openTabIds.filter((id) => validIds.has(id));
       setOpenTabIds(remainingTabs);
@@ -836,6 +1264,8 @@ export const Room = () => {
 
   const handleRenameItem = async (fileId: string, newName: string) => {
     if (!token || userRole !== 'editor') return;
+    const prevTarget = filesRef.current.find((f) => f.id === fileId);
+    const snapshotFiles = filesRef.current.slice();
     const res = await fetch(`${API_URL}/api/room/${roomId}/files/${fileId}`, {
       method: 'PATCH',
       headers: {
@@ -849,6 +1279,33 @@ export const Room = () => {
       throw new Error(data.error || 'Failed to rename item');
     }
     setFiles(data.files || []);
+    if (bridgeTwoWayRef.current && bridgeHandleRef.current && prevTarget) {
+      const targetHandle = bridgeHandleRef.current;
+      const oldPath = prevTarget.name;
+      const cleanNew = newName.trim().replace(/^\/+|\/+$/g, '');
+      const itemType: 'file' | 'folder' = prevTarget.type === 'folder' ? 'folder' : 'file';
+      suppressedLocalWriteRef.current.set(oldPath, Date.now());
+      suppressedLocalWriteRef.current.set(cleanNew, Date.now());
+      if (itemType === 'folder') {
+        const oldPrefix = `${oldPath}/`;
+        for (const key of Array.from(bridgeCacheRef.current.keys())) {
+          const p = key.replace(/^(file|folder):/, '');
+          if (p === oldPath || p.startsWith(oldPrefix)) {
+            bridgeCacheRef.current.delete(key);
+          }
+        }
+        bridgeCacheRef.current.set(`folder:${cleanNew}`, { type: 'folder', lastModified: 0, size: 0, content: '' });
+      } else {
+        bridgeCacheRef.current.delete(`file:${oldPath}`);
+        bridgeCacheRef.current.set(`file:${cleanNew}`, {
+          type: 'file',
+          lastModified: Date.now(),
+          size: new Blob([prevTarget.content || '']).size,
+          content: prevTarget.content || ''
+        });
+      }
+      renameLocalPath(targetHandle, oldPath, cleanNew, itemType, snapshotFiles).catch(() => {});
+    }
     fetchGitStatus();
     showToast('Renamed');
   };
@@ -1192,6 +1649,14 @@ export const Room = () => {
     { id: 'toggle-sidebar', label: 'Toggle Sidebar Panel', shortcut: 'Ctrl+B', icon: 'sidebar', run: () => setSidebarPanelOpen(prev => !prev) },
     { id: 'toggle-wrap', label: `Word Wrap: ${editorSettings.wordWrap ? 'Off' : 'On'}`, shortcut: '', icon: 'wrap', run: () => handleChangeEditorSettings({ ...editorSettings, wordWrap: !editorSettings.wordWrap }) },
     { id: 'voice', label: voice.voiceJoined ? (voice.isMuted ? 'Unmute Microphone' : 'Mute Microphone') : 'Join Voice Chat', shortcut: '', icon: 'mic', run: () => (voice.voiceJoined ? voice.toggleMute() : voice.joinVoice()) },
+    ...(userRole === 'editor' ? [
+      { id: 'local-bridge-connect', label: localBridge.connected ? 'Change Local Folder...' : 'Connect Local Folder...', shortcut: '', icon: 'link', run: handleConnectLocalBridge },
+      ...(localBridge.connected ? [
+        { id: 'local-bridge-sync', label: 'Sync Local Folder Now', shortcut: '', icon: 'link', run: () => runBridgeSync() },
+        { id: 'local-bridge-watch', label: localBridge.watching ? 'Pause Local Folder Watch' : 'Resume Local Folder Watch', shortcut: '', icon: 'link', run: handleToggleBridgeWatching },
+        { id: 'local-bridge-disconnect', label: 'Disconnect Local Folder', shortcut: '', icon: 'link', run: handleDisconnectLocalBridge }
+      ] : [])
+    ] : []),
     ...(activeFile?.language === 'markdown' ? [{ id: 'md-preview', label: markdownPreview ? 'Show Markdown Source' : 'Preview Markdown', shortcut: '', icon: 'file', run: () => setMarkdownPreview(prev => !prev) }] : []),
     ...(githubRepo && userRole === 'editor' && hasGitChanges ? [{ id: 'push', label: 'Push to GitHub...', shortcut: '', icon: 'git', run: openPushDialog }] : []),
     { id: 'export', label: 'Export Workspace as ZIP', shortcut: '', icon: 'zip', run: handleDownloadZip },
@@ -1211,6 +1676,7 @@ export const Room = () => {
     if (kind === 'compass') return <CompassIcon size={15} color={color} />;
     if (kind === 'wrap') return <WrapTextIcon size={15} color={color} />;
     if (kind === 'sidebar') return <PanelLeftIcon size={15} color={color} />;
+    if (kind === 'link') return <LinkIcon size={15} color={color} />;
     return <FileIcon size={15} color={color} />;
   };
 
@@ -1326,6 +1792,12 @@ export const Room = () => {
           onDuplicateItem={handleDuplicateItem}
           onBulkReplace={handleBulkReplace}
           onRequestDeleteItem={setDeleteTarget}
+          localBridge={localBridge}
+          onConnectLocalBridge={handleConnectLocalBridge}
+          onSyncLocalBridgeNow={() => runBridgeSync()}
+          onToggleLocalBridgeWatching={handleToggleBridgeWatching}
+          onToggleLocalBridgeTwoWay={handleToggleBridgeTwoWay}
+          onDisconnectLocalBridge={handleDisconnectLocalBridge}
         />
 
         <main style={{ flex: 1, display: 'flex', flexDirection: 'column', overflow: 'hidden', backgroundColor: 'var(--bg)' }}>
@@ -1583,11 +2055,22 @@ export const Room = () => {
                 <div style={{ fontSize: '15px', fontWeight: 600, color: 'var(--text)' }}>
                   {files.some((f) => f.type !== 'folder') ? 'No file open' : 'Workspace is empty'}
                 </div>
-                <div style={{ fontSize: '13px', maxWidth: '340px' }}>
+                <div style={{ fontSize: '13px', maxWidth: '360px' }}>
                   {files.some((f) => f.type !== 'folder')
                     ? 'Select a file from the Explorer or press Ctrl+P to jump to a file.'
-                    : 'Use the New File or New Folder icons in the Explorer to get started.'}
+                    : 'Create a file in the Explorer, or link a local PC folder to stream your live edits.'}
                 </div>
+                {userRole === 'editor' && !files.some((f) => f.type !== 'folder') && !localBridge.connected && (
+                  <button
+                    type="button"
+                    onClick={handleConnectLocalBridge}
+                    className="cs-btn-secondary"
+                    style={{ height: '36px', padding: '0 14px', fontSize: '13px', marginTop: '6px' }}
+                  >
+                    <LinkIcon size={14} />
+                    <span>Connect local folder</span>
+                  </button>
+                )}
               </div>
             )}
           </div>
@@ -1611,6 +2094,28 @@ export const Room = () => {
             <span style={{ width: '6px', height: '6px', borderRadius: '50%', backgroundColor: getStatusDotColor() }} />
             {getConnectionStatusText()}
           </span>
+          {localBridge.connected && (
+            <button
+              type="button"
+              onClick={() => setRequestedSidebarTab({ tab: 'explorer', nonce: Date.now() })}
+              title="Local Folder Bridge"
+              style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: '6px',
+                background: 'transparent',
+                border: 'none',
+                padding: 0,
+                color: 'var(--text-secondary)',
+                fontSize: '12px',
+                fontFamily: 'inherit',
+                cursor: 'pointer'
+              }}
+            >
+              <span style={{ width: '6px', height: '6px', borderRadius: '50%', backgroundColor: localBridge.watching ? 'var(--success-dot)' : 'var(--warning-dot)' }} />
+              <span>Bridge: {localBridge.folderName}</span>
+            </button>
+          )}
           {githubRepo && (
             <span className="cs-hide-mobile" style={{ fontFamily: 'monospace' }}>
               {githubBranch || 'main'}
@@ -2113,6 +2618,79 @@ export const Room = () => {
         onConfirm={confirmDeleteItem}
         onCancel={() => setDeleteTarget(null)}
       />
+
+      {pendingBridgeModal && (
+        <div
+          onClick={() => {
+            pendingBridgeHandleRef.current = null;
+            setPendingBridgeModal(null);
+          }}
+          style={{
+            position: 'fixed',
+            inset: 0,
+            backgroundColor: 'var(--backdrop)',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            padding: '20px',
+            zIndex: 1500
+          }}
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="cs-modal"
+            style={{
+              width: '100%',
+              maxWidth: '460px',
+              padding: '24px',
+              display: 'flex',
+              flexDirection: 'column',
+              gap: '14px'
+            }}
+          >
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
+              <h3 style={{ margin: 0, fontSize: '16px', fontWeight: 600, color: 'var(--text)' }}>
+                Connect local folder "{pendingBridgeModal.folderName}"
+              </h3>
+              <p style={{ margin: 0, fontSize: '13px', color: 'var(--text-secondary)', lineHeight: 1.5 }}>
+                This workspace already contains files. Choose whether to mirror your local folder or merge its files into the current workspace.
+              </p>
+            </div>
+            <div className="cs-callout-neutral" style={{ padding: '10px 12px', borderRadius: '6px', fontSize: '12px' }}>
+              Ignored folders like node_modules, .git, dist, build, and binary assets are skipped automatically.
+            </div>
+            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '8px', flexWrap: 'wrap' }}>
+              <button
+                type="button"
+                onClick={() => {
+                  pendingBridgeHandleRef.current = null;
+                  setPendingBridgeModal(null);
+                }}
+                className="cs-btn-secondary"
+                style={{ height: '36px', padding: '0 14px', fontSize: '13px' }}
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={() => handleConfirmBridgeConnect('merge')}
+                className="cs-btn-secondary"
+                style={{ height: '36px', padding: '0 14px', fontSize: '13px' }}
+              >
+                Merge files
+              </button>
+              <button
+                type="button"
+                onClick={() => handleConfirmBridgeConnect('replace')}
+                className="cs-btn-primary"
+                style={{ height: '36px', padding: '0 14px', fontSize: '13px' }}
+              >
+                Replace workspace
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

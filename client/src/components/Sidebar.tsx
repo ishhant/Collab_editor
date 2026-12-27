@@ -16,8 +16,27 @@ import {
   CopyIcon,
   ChevronRightIcon,
   ChevronDownIcon,
-  ArrowUpRightIcon
+  ArrowUpRightIcon,
+  LinkIcon,
+  RefreshIcon,
+  PauseIcon,
+  PlayIcon,
+  CloseIcon
 } from './Icons';
+
+export interface LocalBridgeState {
+  supported: boolean;
+  connected: boolean;
+  folderName: string;
+  watching: boolean;
+  twoWay: boolean;
+  syncing: boolean;
+  syncedCount: number;
+  skippedCount: number;
+  lastSyncedAt: string;
+  lastChangeLabel: string;
+  error: string;
+}
 
 export interface FileItem {
   id: string;
@@ -93,6 +112,12 @@ interface SidebarProps {
   onDuplicateItem: (file: FileItem) => Promise<void>;
   onBulkReplace: (updates: Array<{ id: string; content: string }>) => Promise<void>;
   onRequestDeleteItem: (item: FileItem) => void;
+  localBridge?: LocalBridgeState;
+  onConnectLocalBridge?: () => void;
+  onSyncLocalBridgeNow?: () => void;
+  onToggleLocalBridgeWatching?: () => void;
+  onToggleLocalBridgeTwoWay?: () => void;
+  onDisconnectLocalBridge?: () => void;
 }
 
 interface TreeNode {
@@ -239,7 +264,13 @@ export const Sidebar = ({
   onRenameItem,
   onDuplicateItem,
   onBulkReplace,
-  onRequestDeleteItem
+  onRequestDeleteItem,
+  localBridge,
+  onConnectLocalBridge,
+  onSyncLocalBridgeNow,
+  onToggleLocalBridgeWatching,
+  onToggleLocalBridgeTwoWay,
+  onDisconnectLocalBridge
 }: SidebarProps) => {
   const { resolvedTheme } = useTheme();
   const [activeTab, setActiveTab] = useState<ActivityTab>('explorer');
@@ -791,6 +822,17 @@ export const Sidebar = ({
                 <span>Explorer</span>
                 {isEditor && (
                   <div style={{ display: 'flex', alignItems: 'center', gap: '2px' }}>
+                    {onConnectLocalBridge && (
+                      <button
+                        onClick={onConnectLocalBridge}
+                        title={localBridge?.connected ? `Local bridge: ${localBridge.folderName}` : 'Connect local folder'}
+                        aria-label="Connect local folder"
+                        className="cs-btn-ghost"
+                        style={{ width: '28px', height: '28px', padding: 0, color: localBridge?.connected ? 'var(--accent)' : undefined }}
+                      >
+                        <LinkIcon size={14} />
+                      </button>
+                    )}
                     <button
                       onClick={() => startCreate('file')}
                       title={selectedFolder ? `New File in ${selectedFolder}` : 'New File'}
@@ -810,6 +852,118 @@ export const Sidebar = ({
                   </div>
                 )}
               </div>
+
+              {isEditor && localBridge?.connected && (
+                <div style={{
+                  padding: '8px 10px',
+                  borderBottom: '1px solid var(--border)',
+                  backgroundColor: 'var(--surface)',
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: '6px'
+                }}>
+                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '6px' }}>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '6px', minWidth: 0, flex: 1 }}>
+                      <span
+                        className="cs-status-dot"
+                        style={{ backgroundColor: localBridge.watching ? 'var(--success-dot)' : 'var(--warning-dot)' }}
+                      />
+                      <span
+                        title={localBridge.folderName}
+                        style={{
+                          fontSize: '12px',
+                          fontWeight: 500,
+                          color: 'var(--text)',
+                          whiteSpace: 'nowrap',
+                          overflow: 'hidden',
+                          textOverflow: 'ellipsis'
+                        }}
+                      >
+                        {localBridge.folderName}
+                      </span>
+                    </div>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '2px', flexShrink: 0 }}>
+                      <button
+                        type="button"
+                        onClick={() => onSyncLocalBridgeNow?.()}
+                        disabled={localBridge.syncing}
+                        title="Sync local folder now"
+                        aria-label="Sync local folder now"
+                        className="cs-btn-ghost"
+                        style={{ width: '24px', height: '24px', padding: 0 }}
+                      >
+                        <RefreshIcon size={13} />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => onToggleLocalBridgeWatching?.()}
+                        title={localBridge.watching ? 'Pause watching' : 'Resume watching'}
+                        aria-label={localBridge.watching ? 'Pause watching' : 'Resume watching'}
+                        className="cs-btn-ghost"
+                        style={{ width: '24px', height: '24px', padding: 0 }}
+                      >
+                        {localBridge.watching ? <PauseIcon size={12} /> : <PlayIcon size={12} />}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => onDisconnectLocalBridge?.()}
+                        title="Disconnect local folder"
+                        aria-label="Disconnect local folder"
+                        className="cs-btn-ghost"
+                        style={{ width: '24px', height: '24px', padding: 0 }}
+                      >
+                        <CloseIcon size={13} />
+                      </button>
+                    </div>
+                  </div>
+
+                  <div style={{ fontSize: '11.5px', color: 'var(--text-secondary)', fontVariantNumeric: 'tabular-nums' }}>
+                    {localBridge.syncedCount} {localBridge.syncedCount === 1 ? 'file' : 'files'}
+                    {localBridge.skippedCount > 0 ? ` · ${localBridge.skippedCount} skipped` : ''}
+                    {localBridge.syncing ? ' · Syncing...' : localBridge.lastSyncedAt ? ` · ${localBridge.lastSyncedAt}` : ''}
+                  </div>
+
+                  {localBridge.lastChangeLabel && (
+                    <div
+                      title={localBridge.lastChangeLabel}
+                      style={{
+                        fontSize: '11px',
+                        color: 'var(--text-muted)',
+                        fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace',
+                        whiteSpace: 'nowrap',
+                        overflow: 'hidden',
+                        textOverflow: 'ellipsis'
+                      }}
+                    >
+                      {localBridge.lastChangeLabel}
+                    </div>
+                  )}
+
+                  <label style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: '7px',
+                    fontSize: '11.5px',
+                    color: 'var(--text-secondary)',
+                    cursor: 'pointer',
+                    userSelect: 'none'
+                  }}>
+                    <input
+                      type="checkbox"
+                      checked={localBridge.twoWay}
+                      onChange={() => onToggleLocalBridgeTwoWay?.()}
+                      className="cs-checkbox"
+                    />
+                    <span>Two-way sync (save edits to PC)</span>
+                  </label>
+
+                  {localBridge.error && (
+                    <div className="cs-callout-danger" style={{ padding: '6px 8px', borderRadius: '6px', fontSize: '11.5px' }}>
+                      {localBridge.error}
+                    </div>
+                  )}
+                </div>
+              )}
 
               {creatingType && (
                 <div style={{ padding: '10px', borderBottom: '1px solid var(--border)', backgroundColor: 'var(--surface)', display: 'flex', flexDirection: 'column', gap: '6px' }}>
