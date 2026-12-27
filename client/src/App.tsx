@@ -4,6 +4,8 @@ import { AuthProvider } from './context/AuthContext';
 import { ThemeProvider } from './context/ThemeContext';
 import { ToastProvider } from './components/Toast';
 import { Home } from './pages/Home';
+import { SignIn } from './pages/SignIn';
+import { LegalPage } from './pages/LegalPage';
 import { Room } from './pages/Room';
 import { Join } from './pages/Join';
 import { GithubCallback } from './pages/GithubCallback';
@@ -21,6 +23,9 @@ function App() {
             <BrowserRouter>
               <Routes>
                 <Route path="/" element={<Home />} />
+                <Route path="/signin" element={<SignIn />} />
+                <Route path="/privacy" element={<LegalPage kind="privacy" />} />
+                <Route path="/terms" element={<LegalPage kind="terms" />} />
                 <Route path="/workspace/:roomId" element={<Room />} />
                 <Route path="/room/:roomId" element={<Room />} />
                 <Route path="/join/:code" element={<Join />} />
