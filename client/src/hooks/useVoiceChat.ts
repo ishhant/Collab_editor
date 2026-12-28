@@ -18,9 +18,10 @@ interface PeerEntry {
   pendingCandidates: RTCIceCandidateInit[];
   makingOffer: boolean;
   ignoreOffer: boolean;
+  iceFailedNotified: boolean;
 }
 
-const ICE_SERVERS: RTCIceServer[] = [
+const DEFAULT_STUN_SERVERS: RTCIceServer[] = [
   { urls: 'stun:stun.l.google.com:19302' },
   { urls: 'stun:stun1.l.google.com:19302' },
   { urls: 'stun:stun2.l.google.com:19302' }
@@ -58,7 +59,8 @@ export const useVoiceChat = (
   socketRef: React.MutableRefObject<WebSocket | null>,
   selfId: string,
   activeUsers: ActiveUser[],
-  onError: (msg: string) => void
+  onError: (msg: string) => void,
+  options?: { apiUrl?: string; token?: string | null }
 ) => {
   const [voiceJoined, setVoiceJoined] = useState(false);
   const [manualMuted, setManualMuted] = useState(true);
@@ -76,12 +78,43 @@ export const useVoiceChat = (
   const prevSelfIdRef = useRef(selfId);
   const onErrorRef = useRef(onError);
   const autoplayBlockedRef = useRef(false);
+  const iceServersRef = useRef<RTCIceServer[]>(DEFAULT_STUN_SERVERS);
+  const hasTurnRef = useRef(false);
+  const apiUrl = options?.apiUrl || '';
+  const authToken = options?.token || null;
 
   const effectiveMuted = manualMuted && !pttActive;
 
   useEffect(() => {
     onErrorRef.current = onError;
   }, [onError]);
+
+  const fetchIceServers = useCallback(async () => {
+    if (!apiUrl || !authToken) {
+      iceServersRef.current = DEFAULT_STUN_SERVERS;
+      hasTurnRef.current = false;
+      return;
+    }
+
+    const controller = new AbortController();
+    const timeout = window.setTimeout(() => controller.abort(), 3000);
+    try {
+      const res = await fetch(`${apiUrl}/api/voice/ice-servers`, {
+        headers: { Authorization: `Bearer ${authToken}` },
+        signal: controller.signal
+      });
+      if (!res.ok) return;
+      const data = await res.json() as { iceServers?: RTCIceServer[]; hasTurn?: boolean };
+      if (Array.isArray(data.iceServers) && data.iceServers.length > 0) {
+        iceServersRef.current = data.iceServers;
+        hasTurnRef.current = Boolean(data.hasTurn);
+      }
+    } catch {
+      // Fall back to default STUN servers if TURN endpoint is unreachable
+    } finally {
+      window.clearTimeout(timeout);
+    }
+  }, [apiUrl, authToken]);
 
   const sendVoiceState = useCallback((joined: boolean, muted: boolean) => {
     if (socketRef.current && socketRef.current.readyState === WebSocket.OPEN) {
@@ -175,7 +208,7 @@ export const useVoiceChat = (
     const existing = peersRef.current.get(peerId);
     if (existing) return existing;
 
-    const pc = new RTCPeerConnection({ iceServers: ICE_SERVERS });
+    const pc = new RTCPeerConnection({ iceServers: iceServersRef.current });
     const audioEl = document.createElement('audio');
     audioEl.autoplay = true;
     audioEl.muted = false;
@@ -192,7 +225,8 @@ export const useVoiceChat = (
       source: null,
       pendingCandidates: [],
       makingOffer: false,
-      ignoreOffer: false
+      ignoreOffer: false,
+      iceFailedNotified: false
     };
     peersRef.current.set(peerId, entry);
 
@@ -209,11 +243,25 @@ export const useVoiceChat = (
     };
 
     pc.oniceconnectionstatechange = () => {
-      if (pc.iceConnectionState === 'failed' && selfIdRef.current && selfIdRef.current < peerId) {
-        try {
-          pc.restartIce();
-        } catch {
-          // Ignore if browser does not allow restartIce in current state
+      if (pc.iceConnectionState === 'connected' || pc.iceConnectionState === 'completed') {
+        entry.iceFailedNotified = false;
+        return;
+      }
+      if (pc.iceConnectionState === 'failed') {
+        if (selfIdRef.current && selfIdRef.current < peerId) {
+          try {
+            pc.restartIce();
+          } catch {
+            // Ignore if browser does not allow restartIce in current state
+          }
+        }
+        if (!entry.iceFailedNotified) {
+          entry.iceFailedNotified = true;
+          onErrorRef.current(
+            hasTurnRef.current
+              ? 'Voice connection blocked on this network — try rejoining voice'
+              : 'Voice blocked across networks — add a TURN server on the backend'
+          );
         }
       }
     };
@@ -228,7 +276,7 @@ export const useVoiceChat = (
           if (err instanceof DOMException && err.name === 'NotAllowedError') {
             if (!autoplayBlockedRef.current) {
               autoplayBlockedRef.current = true;
-              onErrorRef.current('Click anywhere in the page to enable voice audio playback');
+              onErrorRef.current('Tap or click anywhere to enable voice audio');
             }
           }
         });
@@ -357,6 +405,13 @@ export const useVoiceChat = (
         await audioCtxRef.current.resume();
       }
       if (audioCtxRef.current) {
+        // Play a 1-sample silent buffer inside the tap gesture to unlock audio output on iOS/mobile Safari
+        const silentBuf = audioCtxRef.current.createBuffer(1, 1, 22050);
+        const silentSrc = audioCtxRef.current.createBufferSource();
+        silentSrc.buffer = silentBuf;
+        silentSrc.connect(audioCtxRef.current.destination);
+        silentSrc.start(0);
+
         const source = audioCtxRef.current.createMediaStreamSource(stream);
         const analyser = audioCtxRef.current.createAnalyser();
         analyser.fftSize = 256;
@@ -367,6 +422,8 @@ export const useVoiceChat = (
       // Speaking-level metering is optional; voice playback/transmission still works
     }
 
+    await fetchIceServers();
+
     voiceJoinedRef.current = true;
     effectiveMutedRef.current = true;
     setManualMuted(true);
@@ -374,7 +431,7 @@ export const useVoiceChat = (
     setVoiceJoined(true);
     setConnectionQuality('good');
     sendVoiceState(true, true);
-  }, [onError, sendVoiceState]);
+  }, [fetchIceServers, onError, sendVoiceState]);
 
   const leaveVoice = useCallback(() => {
     voiceJoinedRef.current = false;
@@ -482,9 +539,17 @@ export const useVoiceChat = (
 
       let worst: ConnectionQuality = 'good';
       for (const entry of peersRef.current.values()) {
-        if (entry.pc.connectionState === 'failed' || entry.pc.connectionState === 'disconnected') {
+        if (
+          entry.pc.connectionState === 'failed' ||
+          entry.pc.connectionState === 'disconnected' ||
+          entry.pc.iceConnectionState === 'failed' ||
+          entry.pc.iceConnectionState === 'disconnected'
+        ) {
           worst = 'poor';
           continue;
+        }
+        if (entry.pc.iceConnectionState === 'checking' && worst === 'good') {
+          worst = 'fair';
         }
         try {
           const report = await entry.pc.getStats();

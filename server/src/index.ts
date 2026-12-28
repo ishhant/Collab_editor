@@ -628,6 +628,88 @@ app.get('/api/system/status', async (req, res) => {
   }
 });
 
+app.get('/api/voice/ice-servers', requireAuth, async (_req: AuthenticatedRequest, res) => {
+  const defaultStun = [
+    { urls: 'stun:stun.l.google.com:19302' },
+    { urls: 'stun:stun1.l.google.com:19302' }
+  ];
+
+  const cfKeyId = process.env.CLOUDFLARE_TURN_KEY_ID || '';
+  const cfToken = process.env.CLOUDFLARE_TURN_API_TOKEN || '';
+  if (cfKeyId && cfToken) {
+    try {
+      const cfRes = await fetch(
+        `https://rtc.live.cloudflare.com/v1/turn/keys/${encodeURIComponent(cfKeyId)}/credentials/generate-ice-servers`,
+        {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${cfToken}`,
+            'Content-Type': 'application/json'
+          },
+          body: JSON.stringify({ ttl: 86400 })
+        }
+      );
+      if (cfRes.ok) {
+        const cfData = await cfRes.json() as { iceServers?: unknown };
+        const servers = Array.isArray(cfData?.iceServers)
+          ? cfData.iceServers
+          : cfData?.iceServers
+            ? [cfData.iceServers]
+            : [];
+        if (servers.length > 0) {
+          res.json({ iceServers: [...defaultStun, ...servers], hasTurn: true, provider: 'cloudflare' });
+          return;
+        }
+      }
+    } catch (err) {
+      console.warn('Cloudflare TURN fetch failed, falling back:', err);
+    }
+  }
+
+  const meteredDomain = (process.env.METERED_DOMAIN || '').replace(/^https?:\/\//, '').replace(/\/+$/, '');
+  const meteredApiKey = process.env.METERED_API_KEY || '';
+  if (meteredDomain && meteredApiKey) {
+    try {
+      const mRes = await fetch(
+        `https://${meteredDomain}/api/v1/turn/credentials?apiKey=${encodeURIComponent(meteredApiKey)}`
+      );
+      if (mRes.ok) {
+        const mData = await mRes.json();
+        if (Array.isArray(mData) && mData.length > 0) {
+          res.json({ iceServers: mData, hasTurn: true, provider: 'metered' });
+          return;
+        }
+      }
+    } catch (err) {
+      console.warn('Metered TURN fetch failed, falling back:', err);
+    }
+  }
+
+  const customTurnUrls = (process.env.TURN_URLS || '')
+    .split(',')
+    .map((u) => u.trim())
+    .filter(Boolean);
+  const customTurnUser = process.env.TURN_USERNAME || '';
+  const customTurnPass = process.env.TURN_CREDENTIAL || '';
+  if (customTurnUrls.length > 0 && customTurnUser && customTurnPass) {
+    res.json({
+      iceServers: [
+        ...defaultStun,
+        {
+          urls: customTurnUrls,
+          username: customTurnUser,
+          credential: customTurnPass
+        }
+      ],
+      hasTurn: true,
+      provider: 'custom'
+    });
+    return;
+  }
+
+  res.json({ iceServers: defaultStun, hasTurn: false, provider: 'stun-only' });
+});
+
 app.get('/', (req, res) => {
   res.send('Hello from the CoSync Backend!');
 });

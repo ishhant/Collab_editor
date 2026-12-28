@@ -298,7 +298,8 @@ export const Room = () => {
     socketRef,
     selfId,
     activeUsers,
-    useCallback((msg: string) => showToast(msg, 'error'), [showToast])
+    useCallback((msg: string) => showToast(msg, 'error'), [showToast]),
+    { apiUrl: API_URL, token }
   );
   const voiceSignalHandlerRef = useRef(voice.handleSignal);
   voiceSignalHandlerRef.current = voice.handleSignal;
