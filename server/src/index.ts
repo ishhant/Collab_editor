@@ -12,6 +12,7 @@ import { RoomModel } from './models/Room';
 import { UserModel } from './models/User';
 import { SystemSettingsModel } from './models/SystemSettings';
 import { AuditLogModel } from './models/AuditLog';
+import { InterviewEvaluationModel } from './models/InterviewEvaluation';
 
 interface JwtPayload {
   userId: string;
@@ -19,6 +20,8 @@ interface JwtPayload {
   email: string;
   picture: string;
   isAdmin?: boolean;
+  isGuest?: boolean;
+  guestRoomId?: string;
 }
 
 interface AuthenticatedRequest extends Request {
@@ -440,13 +443,33 @@ const getRoomCreatorId = (createdBy: unknown): string => {
 
 const getUserRoomAccess = (
   room: {
+    roomId?: string;
+    mode?: string;
     createdBy?: unknown;
     shareVisibility?: string;
     shareRole?: string;
     invitedEmails?: string[];
+    interview?: {
+      status?: string;
+      allowGuestJoin?: boolean;
+    } | null;
   },
   user: JwtPayload
 ) => {
+  if (user.isGuest) {
+    const canGuestAccess =
+      room.mode === 'interview' &&
+      Boolean(room.interview?.allowGuestJoin) &&
+      Boolean(room.roomId) &&
+      user.guestRoomId === room.roomId;
+    if (!canGuestAccess) {
+      return { allowed: false, isOwner: false, role: 'viewer' as const, isAdminView: false };
+    }
+    const ended = room.interview?.status === 'ended';
+    const role = ended || room.shareRole === 'viewer' ? ('viewer' as const) : ('editor' as const);
+    return { allowed: true, isOwner: false, role, isAdminView: false };
+  }
+
   const isOwner = getRoomCreatorId(room.createdBy) === user.userId;
   if (isOwner) {
     return { allowed: true, isOwner: true, role: 'editor' as const, isAdminView: false };
@@ -460,14 +483,59 @@ const getUserRoomAccess = (
       return { allowed: false, isOwner: false, role: 'viewer' as const, isAdminView: false };
     }
   }
+  if (room.mode === 'interview' && room.interview?.status === 'ended') {
+    return { allowed: true, isOwner: false, role: 'viewer' as const, isAdminView: false };
+  }
   const role = room.shareRole === 'viewer' ? ('viewer' as const) : ('editor' as const);
   return { allowed: true, isOwner: false, role, isAdminView: false };
 };
+
+const computeInterviewRemainingSeconds = (interview?: {
+  status?: string;
+  durationMinutes?: number;
+  remainingSeconds?: number;
+  lastResumedAt?: Date | string | null;
+} | null) => {
+  if (!interview) return 0;
+  const durationMinutes = Number(interview.durationMinutes || 0);
+  if (durationMinutes <= 0) return 0;
+  const baseRemaining = Math.max(0, Number(interview.remainingSeconds ?? durationMinutes * 60));
+  if (interview.status === 'live' && interview.lastResumedAt) {
+    const elapsedSec = Math.max(0, Math.floor((Date.now() - new Date(interview.lastResumedAt).getTime()) / 1000));
+    return Math.max(0, baseRemaining - elapsedSec);
+  }
+  return baseRemaining;
+};
+
+const formatInterviewSummary = (interview?: {
+  status?: string;
+  durationMinutes?: number;
+  remainingSeconds?: number;
+  lastResumedAt?: Date | string | null;
+  endedAt?: Date | string | null;
+  requireLobby?: boolean;
+  allowGuestJoin?: boolean;
+  promptMarkdown?: string;
+  candidateName?: string;
+  templateKind?: string;
+} | null) => ({
+  status: (interview?.status || 'waiting') as 'waiting' | 'live' | 'paused' | 'ended',
+  durationMinutes: Number(interview?.durationMinutes ?? 45),
+  remainingSeconds: computeInterviewRemainingSeconds(interview),
+  lastResumedAt: interview?.lastResumedAt || null,
+  endedAt: interview?.endedAt || null,
+  requireLobby: interview?.requireLobby !== false,
+  allowGuestJoin: interview?.allowGuestJoin !== false,
+  promptMarkdown: interview?.promptMarkdown || '',
+  candidateName: interview?.candidateName || '',
+  templateKind: interview?.templateKind || 'js-dsa'
+});
 
 const formatRoomSummary = (room: {
   roomId: string;
   shareCode?: string | null;
   name?: string;
+  mode?: string;
   githubRepo?: string;
   githubBranch?: string;
   isPinned?: boolean;
@@ -481,6 +549,18 @@ const formatRoomSummary = (room: {
   lastOpenedAt?: Date | null;
   lastEditedAt?: Date;
   updatedAt?: Date;
+  interview?: {
+    status?: string;
+    durationMinutes?: number;
+    remainingSeconds?: number;
+    lastResumedAt?: Date | string | null;
+    endedAt?: Date | string | null;
+    requireLobby?: boolean;
+    allowGuestJoin?: boolean;
+    promptMarkdown?: string;
+    candidateName?: string;
+    templateKind?: string;
+  } | null;
   files: Array<{ type?: string; language?: string; content?: string }>;
 }) => {
   const ownerObj =
@@ -492,6 +572,7 @@ const formatRoomSummary = (room: {
     roomId: room.roomId,
     shareCode: room.shareCode || room.roomId,
     name: room.name || 'Untitled Workspace',
+    mode: room.mode === 'interview' ? ('interview' as const) : ('workspace' as const),
     ownerName: ownerObj?.name || '',
     githubRepo: room.githubRepo || '',
     githubBranch: room.githubBranch || '',
@@ -507,7 +588,8 @@ const formatRoomSummary = (room: {
     totalBytes: getRoomTotalBytes(room.files),
     languages: getRoomLanguages(room.files),
     languageStats: getRoomLanguageStats(room.files),
-    updatedAt: room.lastEditedAt || room.updatedAt
+    updatedAt: room.lastEditedAt || room.updatedAt,
+    ...(room.mode === 'interview' ? { interview: formatInterviewSummary(room.interview) } : {})
   };
 };
 
@@ -568,6 +650,20 @@ const requireAuth = async (req: AuthenticatedRequest, res: Response, next: NextF
       res.status(503).json({ error: 'Database connection warming up' });
       return;
     }
+    if (decoded.isGuest && decoded.guestRoomId) {
+      const guestRoom = await RoomModel.findOne({ roomId: decoded.guestRoomId }).select('mode interview.allowGuestJoin');
+      if (!guestRoom || guestRoom.mode !== 'interview' || !guestRoom.interview?.allowGuestJoin) {
+        res.status(401).json({ error: 'Guest interview access has expired or been disabled.' });
+        return;
+      }
+      req.user = {
+        ...decoded,
+        isAdmin: false,
+        isGuest: true
+      };
+      next();
+      return;
+    }
     const dbUser = await UserModel.findById(decoded.userId).select('role email isSuspended suspensionReason lastActiveAt');
     if (!dbUser) {
       res.status(401).json({ error: 'Account not found' });
@@ -597,6 +693,14 @@ const requireAuth = async (req: AuthenticatedRequest, res: Response, next: NextF
 const requireAdmin = (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
   if (!req.user?.isAdmin) {
     res.status(403).json({ error: 'Admin access required' });
+    return;
+  }
+  next();
+};
+
+const requireNonGuest = (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
+  if (req.user?.isGuest) {
+    res.status(403).json({ error: 'Sign in with Google or GitHub to access workspaces and dashboard.' });
     return;
   }
   next();
@@ -1006,6 +1110,22 @@ app.post('/api/auth/github', async (req, res) => {
 });
 
 app.get('/api/auth/me', requireAuth, async (req: AuthenticatedRequest, res) => {
+  if (req.user!.isGuest) {
+    res.json({
+      user: {
+        id: req.user!.userId,
+        name: req.user!.name,
+        email: req.user!.email,
+        picture: '',
+        role: 'user',
+        plan: 'free',
+        isAdmin: false,
+        isGuest: true,
+        guestRoomId: req.user!.guestRoomId || ''
+      }
+    });
+    return;
+  }
   const info = await ensureUserReferralAndLimit(req.user!.userId);
   res.json({
     user: {
@@ -1024,6 +1144,111 @@ app.get('/api/auth/me', requireAuth, async (req: AuthenticatedRequest, res) => {
   });
 });
 
+app.get('/api/join/:code/preview', async (req, res) => {
+  try {
+    const rawCode = Array.isArray(req.params.code) ? req.params.code[0] : req.params.code;
+    const code = (rawCode || '').trim();
+    if (!code) {
+      res.status(404).json({ error: 'Invalid invite link' });
+      return;
+    }
+    const room = await RoomModel.findOne({ $or: [{ shareCode: code }, { roomId: code }] })
+      .select('roomId shareCode name mode shareVisibility createdBy interview.status interview.durationMinutes interview.requireLobby interview.allowGuestJoin')
+      .populate('createdBy', 'name');
+    if (!room) {
+      res.status(404).json({ error: 'Invite link not found or expired.' });
+      return;
+    }
+    const ownerDoc = room.createdBy as unknown as { name?: string } | null;
+    res.json({
+      roomId: room.roomId,
+      shareCode: room.shareCode || room.roomId,
+      name: room.name || 'Untitled Workspace',
+      mode: room.mode === 'interview' ? 'interview' : 'workspace',
+      ownerName: ownerDoc?.name || 'Host',
+      shareVisibility: room.shareVisibility || 'invited',
+      allowGuestJoin: Boolean(room.mode === 'interview' && room.interview?.allowGuestJoin),
+      requireLobby: Boolean(room.mode === 'interview' && room.interview?.requireLobby),
+      interviewStatus: room.mode === 'interview' ? (room.interview?.status || 'waiting') : undefined,
+      durationMinutes: room.mode === 'interview' ? Number(room.interview?.durationMinutes ?? 45) : undefined
+    });
+  } catch (error) {
+    console.error('Invite preview error:', error);
+    res.status(500).json({ error: 'Failed to inspect invite link' });
+  }
+});
+
+app.post('/api/auth/guest-interview', async (req, res) => {
+  try {
+    const settings = await getSystemSettings();
+    if (settings.maintenanceMode) {
+      res.status(503).json({ error: 'CoSync is currently in maintenance mode.', maintenanceMode: true });
+      return;
+    }
+    const code = typeof req.body?.code === 'string' ? req.body.code.trim() : '';
+    const rawName = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
+    const rawEmail = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
+
+    if (!code) {
+      res.status(400).json({ error: 'Interview code is required.' });
+      return;
+    }
+    if (rawName.length < 2 || rawName.length > 50) {
+      res.status(400).json({ error: 'Please enter your name (2 to 50 characters).' });
+      return;
+    }
+
+    const room = await RoomModel.findOne({ $or: [{ shareCode: code }, { roomId: code }] });
+    if (!room || room.mode !== 'interview') {
+      res.status(404).json({ error: 'Interview room not found.' });
+      return;
+    }
+    if (!room.interview?.allowGuestJoin) {
+      res.status(403).json({ error: 'Guest join is disabled for this interview. Sign in with Google or GitHub.' });
+      return;
+    }
+    if (room.shareVisibility === 'invited') {
+      const allowedEmails = (room.invitedEmails || []).map((e) => e.toLowerCase());
+      if (!rawEmail || !allowedEmails.includes(rawEmail)) {
+        res.status(403).json({ error: 'This interview is restricted to invited emails. Enter your invited email or sign in.' });
+        return;
+      }
+    }
+
+    const guestId = `guest_${crypto.randomUUID()}`;
+    const guestEmail = rawEmail || `${guestId}@guest.cosync`;
+    const payload: JwtPayload = {
+      userId: guestId,
+      name: rawName,
+      email: guestEmail,
+      picture: '',
+      isAdmin: false,
+      isGuest: true,
+      guestRoomId: room.roomId
+    };
+    const token = jwt.sign(payload, JWT_SECRET, { expiresIn: '12h' });
+
+    res.json({
+      token,
+      roomId: room.roomId,
+      user: {
+        id: guestId,
+        name: rawName,
+        email: guestEmail,
+        picture: '',
+        role: 'user',
+        plan: 'free',
+        isAdmin: false,
+        isGuest: true,
+        guestRoomId: room.roomId
+      }
+    });
+  } catch (error) {
+    console.error('Guest interview auth error:', error);
+    res.status(500).json({ error: 'Failed to join interview as guest' });
+  }
+});
+
 app.post('/api/auth/tour-complete', requireAuth, async (req: AuthenticatedRequest, res) => {
   try {
     await UserModel.findByIdAndUpdate(req.user!.userId, { $set: { hasCompletedTour: true } });
@@ -1033,7 +1258,7 @@ app.post('/api/auth/tour-complete', requireAuth, async (req: AuthenticatedReques
   }
 });
 
-app.get('/api/rooms', requireAuth, async (req: AuthenticatedRequest, res) => {
+app.get('/api/rooms', requireAuth, requireNonGuest, async (req: AuthenticatedRequest, res) => {
   try {
     const settings = await getSystemSettings();
     if (settings.maintenanceMode && !req.user!.isAdmin) {
@@ -1041,7 +1266,7 @@ app.get('/api/rooms', requireAuth, async (req: AuthenticatedRequest, res) => {
       return;
     }
     const lowerEmail = req.user!.email.trim().toLowerCase();
-    const [userRooms, sharedRoomsDocs, quotaInfo] = await Promise.all([
+    const [allOwnedDocs, allSharedDocs, quotaInfo] = await Promise.all([
       RoomModel.find({ createdBy: req.user!.userId })
         .sort({ isPinned: -1, lastEditedAt: -1, updatedAt: -1 })
         .populate('createdBy', 'name'),
@@ -1055,22 +1280,27 @@ app.get('/api/rooms', requireAuth, async (req: AuthenticatedRequest, res) => {
       ensureUserReferralAndLimit(req.user!.userId)
     ]);
 
-    for (const r of userRooms) {
+    for (const r of allOwnedDocs) {
       if (!r.shareCode) {
         r.shareCode = createShareCode();
         RoomModel.updateOne({ _id: r._id }, { $set: { shareCode: r.shareCode } }).catch(() => {});
       }
     }
-    for (const r of sharedRoomsDocs) {
+    for (const r of allSharedDocs) {
       if (!r.shareCode) {
         r.shareCode = createShareCode();
         RoomModel.updateOne({ _id: r._id }, { $set: { shareCode: r.shareCode } }).catch(() => {});
       }
     }
 
+    const userRooms = allOwnedDocs.filter((r) => r.mode !== 'interview');
+    const sharedRoomsDocs = allSharedDocs.filter((r) => r.mode !== 'interview');
+    const ownedInterviews = allOwnedDocs.filter((r) => r.mode === 'interview');
+    const joinedInterviewDocs = allSharedDocs.filter((r) => r.mode === 'interview');
+
     const allCollabEmails = Array.from(
       new Set(
-        [...userRooms, ...sharedRoomsDocs]
+        [...allOwnedDocs, ...allSharedDocs]
           .flatMap((r) => (Array.isArray(r.invitedEmails) ? r.invitedEmails : []))
           .map((e) => String(e).trim().toLowerCase())
           .filter(Boolean)
@@ -1100,7 +1330,7 @@ app.get('/api/rooms', requireAuth, async (req: AuthenticatedRequest, res) => {
       ...formatRoomSummary(r),
       collaborators: resolveRoomCollaborators(r.invitedEmails)
     }));
-    const totalStorageBytes = mappedOwned.reduce((sum, r) => sum + (r.totalBytes || 0), 0);
+    const totalStorageBytes = allOwnedDocs.reduce((sum, r) => sum + getRoomTotalBytes(r.files), 0);
     const mappedShared = sharedRoomsDocs.map((room) => {
       const ownerDoc = room.createdBy as unknown as { name?: string; picture?: string } | null;
       return {
@@ -1111,10 +1341,26 @@ app.get('/api/rooms', requireAuth, async (req: AuthenticatedRequest, res) => {
         collaborators: resolveRoomCollaborators(room.invitedEmails)
       };
     });
+    const mappedInterviews = ownedInterviews.map((r) => ({
+      ...formatRoomSummary(r),
+      collaborators: resolveRoomCollaborators(r.invitedEmails)
+    }));
+    const mappedJoinedInterviews = joinedInterviewDocs.map((room) => {
+      const ownerDoc = room.createdBy as unknown as { name?: string; picture?: string } | null;
+      return {
+        ...formatRoomSummary(room),
+        ownerName: ownerDoc?.name || 'Interviewer',
+        ownerPicture: ownerDoc?.picture || '',
+        sharedRole: room.interview?.status === 'ended' || room.shareRole === 'viewer' ? 'viewer' : 'editor',
+        collaborators: resolveRoomCollaborators(room.invitedEmails)
+      };
+    });
 
     res.json({
       rooms: mappedOwned,
       sharedRooms: mappedShared,
+      interviews: mappedInterviews,
+      joinedInterviews: mappedJoinedInterviews,
       totalStorageBytes,
       baseWorkspacesLimit: quotaInfo.limits.baseWorkspaceLimit,
       maxWorkspaces: quotaInfo.limit,
@@ -1414,10 +1660,10 @@ app.post('/api/github/preview-import', requireAuth, async (req: AuthenticatedReq
   }
 });
 
-app.post('/api/rooms/import-github', requireAuth, async (req: AuthenticatedRequest, res) => {
+app.post('/api/rooms/import-github', requireAuth, requireNonGuest, async (req: AuthenticatedRequest, res) => {
   try {
     const [existingCount, quotaInfo, settings] = await Promise.all([
-      RoomModel.countDocuments({ createdBy: req.user!.userId }),
+      RoomModel.countDocuments({ createdBy: req.user!.userId, mode: { $ne: 'interview' } }),
       ensureUserReferralAndLimit(req.user!.userId),
       getSystemSettings()
     ]);
@@ -1968,10 +2214,10 @@ app.post('/api/room/:roomId/push-github', requireAuth, async (req: Authenticated
   }
 });
 
-app.post('/api/rooms/sample', requireAuth, async (req: AuthenticatedRequest, res) => {
+app.post('/api/rooms/sample', requireAuth, requireNonGuest, async (req: AuthenticatedRequest, res) => {
   try {
     const [existingCount, quotaInfo, settings] = await Promise.all([
-      RoomModel.countDocuments({ createdBy: req.user!.userId }),
+      RoomModel.countDocuments({ createdBy: req.user!.userId, mode: { $ne: 'interview' } }),
       ensureUserReferralAndLimit(req.user!.userId),
       getSystemSettings()
     ]);
@@ -2020,10 +2266,10 @@ app.post('/api/rooms/sample', requireAuth, async (req: AuthenticatedRequest, res
   }
 });
 
-app.post('/api/rooms', requireAuth, async (req: AuthenticatedRequest, res) => {
+app.post('/api/rooms', requireAuth, requireNonGuest, async (req: AuthenticatedRequest, res) => {
   try {
     const [existingCount, quotaInfo, settings] = await Promise.all([
-      RoomModel.countDocuments({ createdBy: req.user!.userId }),
+      RoomModel.countDocuments({ createdBy: req.user!.userId, mode: { $ne: 'interview' } }),
       ensureUserReferralAndLimit(req.user!.userId),
       getSystemSettings()
     ]);
@@ -2115,10 +2361,10 @@ app.post('/api/rooms', requireAuth, async (req: AuthenticatedRequest, res) => {
   }
 });
 
-app.post('/api/rooms/:roomId/duplicate', requireAuth, async (req: AuthenticatedRequest, res) => {
+app.post('/api/rooms/:roomId/duplicate', requireAuth, requireNonGuest, async (req: AuthenticatedRequest, res) => {
   try {
     const [existingCount, quotaInfo, settings] = await Promise.all([
-      RoomModel.countDocuments({ createdBy: req.user!.userId }),
+      RoomModel.countDocuments({ createdBy: req.user!.userId, mode: { $ne: 'interview' } }),
       ensureUserReferralAndLimit(req.user!.userId),
       getSystemSettings()
     ]);
@@ -2309,10 +2555,26 @@ app.get('/api/join/:code', requireAuth, async (req: AuthenticatedRequest, res) =
       room.shareCode = createShareCode();
       await room.save().catch(() => {});
     }
+    if (
+      room.mode === 'interview' &&
+      !access.isOwner &&
+      !access.isAdminView &&
+      !req.user!.isGuest &&
+      req.user!.email
+    ) {
+      const lowerEmail = req.user!.email.trim().toLowerCase();
+      if (!(room.invitedEmails || []).includes(lowerEmail)) {
+        RoomModel.updateOne(
+          { _id: room._id },
+          { $addToSet: { invitedEmails: lowerEmail } }
+        ).catch(() => {});
+      }
+    }
     res.json({
       roomId: room.roomId,
       shareCode: room.shareCode,
-      name: room.name || 'Untitled Workspace'
+      name: room.name || 'Untitled Workspace',
+      mode: room.mode === 'interview' ? 'interview' : 'workspace'
     });
   } catch (error) {
     console.error('Error resolving invite code:', error);
@@ -2331,6 +2593,10 @@ app.delete('/api/rooms/:roomId', requireAuth, async (req: AuthenticatedRequest, 
     if (!deleted) {
       res.status(404).json({ error: 'Workspace not found or unauthorized' });
       return;
+    }
+
+    if (deleted.mode === 'interview') {
+      InterviewEvaluationModel.deleteOne({ roomId }).catch(() => {});
     }
 
     await recordAuditLog(
@@ -2396,11 +2662,48 @@ app.get('/api/room/:roomId', requireAuth, async (req: AuthenticatedRequest, res)
     }
 
     const ownerDoc = room.createdBy as unknown as { _id?: mongoose.Types.ObjectId; name?: string } | null;
+    const isInterview = room.mode === 'interview';
+    const admittedList = Array.isArray(room.interview?.admittedUserIds) ? room.interview!.admittedUserIds : [];
+    const needsLobbyGate =
+      isInterview &&
+      !access.isOwner &&
+      !access.isAdminView &&
+      Boolean(room.interview?.requireLobby) &&
+      room.interview?.status !== 'ended' &&
+      !admittedList.includes(req.user!.userId);
+
+    const formattedInterview = isInterview ? formatInterviewSummary(room.interview) : undefined;
+
+    if (needsLobbyGate && formattedInterview) {
+      res.json({
+        roomId: room.roomId,
+        shareCode: room.shareCode,
+        name: room.name,
+        mode: 'interview',
+        ownerName: ownerDoc?.name || 'Interviewer',
+        githubRepo: '',
+        githubBranch: '',
+        files: [],
+        isOwner: false,
+        isAdminView: false,
+        userRole: 'viewer',
+        shareVisibility: room.shareVisibility || 'invited',
+        shareRole: room.shareRole || 'viewer',
+        invitedEmails: [],
+        lobbyStatus: 'waiting',
+        interview: {
+          ...formattedInterview,
+          promptMarkdown: ''
+        }
+      });
+      return;
+    }
 
     res.json({
       roomId: room.roomId,
       shareCode: room.shareCode,
       name: room.name,
+      mode: isInterview ? 'interview' : 'workspace',
       ownerName: ownerDoc?.name || 'Workspace owner',
       githubRepo: room.githubRepo,
       githubBranch: room.githubBranch,
@@ -2410,7 +2713,8 @@ app.get('/api/room/:roomId', requireAuth, async (req: AuthenticatedRequest, res)
       userRole: access.role,
       shareVisibility: room.shareVisibility || 'invited',
       shareRole: room.shareRole || 'viewer',
-      invitedEmails: access.isOwner ? (room.invitedEmails || []) : []
+      invitedEmails: access.isOwner ? (room.invitedEmails || []) : [],
+      ...(isInterview ? { lobbyStatus: 'admitted', interview: formattedInterview } : {})
     });
   } catch (error) {
     console.error('Error fetching room:', error);
@@ -2792,6 +3096,786 @@ app.delete('/api/room/:roomId/files/:fileId', requireAuth, async (req: Authentic
   }
 });
 
+const INTERVIEW_TEMPLATES: Record<string, {
+  promptMarkdown: string;
+  files: Array<{ name: string; type: 'file'; language: string; content: string }>;
+}> = {
+  'js-dsa': {
+    promptMarkdown: '## Two Sum\n\nGiven an array of integers `nums` and an integer `target`, return indices of the two numbers such that they add up to `target`.\n\n### Example\n```txt\nInput: nums = [2, 7, 11, 15], target = 9\nOutput: [0, 1]\n```\n\n### Constraints\n- Assume each input has exactly one solution.\n- Aim for `O(n)` time complexity.',
+    files: [
+      {
+        name: 'solution.js',
+        type: 'file',
+        language: 'javascript',
+        content: `function twoSum(nums, target) {\n  const seen = new Map();\n  for (let i = 0; i < nums.length; i++) {\n    const complement = target - nums[i];\n    if (seen.has(complement)) {\n      return [seen.get(complement), i];\n    }\n    seen.set(nums[i], i);\n  }\n  return [];\n}\n\nconsole.log('Test 1:', JSON.stringify(twoSum([2, 7, 11, 15], 9)));\nconsole.log('Test 2:', JSON.stringify(twoSum([3, 2, 4], 6)));\n`
+      }
+    ]
+  },
+  'ts-dsa': {
+    promptMarkdown: '## Valid Parentheses\n\nGiven a string `s` containing `(`, `)`, `{`, `}`, `[` and `]`, determine if the input string is valid.\n\n- Open brackets must be closed by the same type and in the correct order.',
+    files: [
+      {
+        name: 'solution.ts',
+        type: 'file',
+        language: 'typescript',
+        content: `export function isValid(s: string): boolean {\n  const stack: string[] = [];\n  const pairs: Record<string, string> = { ')': '(', '}': '{', ']': '[' };\n  for (const ch of s) {\n    if (ch in pairs) {\n      if (stack.pop() !== pairs[ch]) return false;\n    } else {\n      stack.push(ch);\n    }\n  }\n  return stack.length === 0;\n}\n\nconsole.log('()[]{}:', isValid('()[]{}'));\nconsole.log('(]:', isValid('(]'));\n`
+      }
+    ]
+  },
+  'python-dsa': {
+    promptMarkdown: '## Longest Substring Without Repeating Characters\n\nGiven a string `s`, find the length of the longest substring without repeating characters.\n\n### Example\n```txt\nInput: "abcabcbb"\nOutput: 3\n```',
+    files: [
+      {
+        name: 'solution.py',
+        type: 'file',
+        language: 'python',
+        content: `def length_of_longest_substring(s: str) -> int:\n    seen = {}\n    left = 0\n    best = 0\n    for right, ch in enumerate(s):\n        if ch in seen and seen[ch] >= left:\n            left = seen[ch] + 1\n        seen[ch] = right\n        best = max(best, right - left + 1)\n    return best\n\n\nif __name__ == "__main__":\n    print("abcabcbb ->", length_of_longest_substring("abcabcbb"))\n    print("bbbbb ->", length_of_longest_substring("bbbbb"))\n`
+      }
+    ]
+  },
+  'cpp-dsa': {
+    promptMarkdown: '## Maximum Subarray (Kadane\'s Algorithm)\n\nGiven an integer array `nums`, find the contiguous subarray with the largest sum and return its sum.',
+    files: [
+      {
+        name: 'main.cpp',
+        type: 'file',
+        language: 'cpp',
+        content: `#include <iostream>\n#include <vector>\n#include <algorithm>\nusing namespace std;\n\nint maxSubArray(const vector<int>& nums) {\n    int best = nums[0], cur = nums[0];\n    for (size_t i = 1; i < nums.size(); ++i) {\n        cur = max(nums[i], cur + nums[i]);\n        best = max(best, cur);\n    }\n    return best;\n}\n\nint main() {\n    vector<int> nums = {-2, 1, -3, 4, -1, 2, 1, -5, 4};\n    cout << "Max Sum: " << maxSubArray(nums) << "\\n";\n    return 0;\n}\n`
+      }
+    ]
+  },
+  'java-dsa': {
+    promptMarkdown: '## Binary Search\n\nGiven a sorted array of integers `nums` and a target `target`, return the index if found, otherwise `-1`.',
+    files: [
+      {
+        name: 'Main.java',
+        type: 'file',
+        language: 'java',
+        content: `public class Main {\n    public static int search(int[] nums, int target) {\n        int lo = 0, hi = nums.length - 1;\n        while (lo <= hi) {\n            int mid = lo + (hi - lo) / 2;\n            if (nums[mid] == target) return mid;\n            if (nums[mid] < target) lo = mid + 1;\n            else hi = mid - 1;\n        }\n        return -1;\n    }\n\n    public static void main(String[] args) {\n        int[] nums = {-1, 0, 3, 5, 9, 12};\n        System.out.println("Index of 9: " + search(nums, 9));\n    }\n}\n`
+      }
+    ]
+  },
+  'react-ui': {
+    promptMarkdown: '## Interactive Search Filter\n\nBuild a live search filter / debounce widget using HTML, CSS, and JavaScript. Use **Run / Preview** to test live DOM rendering and console output.',
+    files: [
+      {
+        name: 'index.html',
+        type: 'file',
+        language: 'html',
+        content: `<div class="card">\n  <h2>Search Candidates</h2>\n  <input id="search" type="text" placeholder="Type a name..." />\n  <ul id="results"></ul>\n</div>\n`
+      },
+      {
+        name: 'styles.css',
+        type: 'file',
+        language: 'css',
+        content: `body {\n  font-family: system-ui, sans-serif;\n  background: #0f1117;\n  color: #e5e7eb;\n  padding: 20px;\n}\n.card {\n  max-width: 380px;\n  padding: 16px;\n  border: 1px solid #2b303b;\n  border-radius: 10px;\n  background: #161922;\n}\ninput {\n  width: 100%;\n  padding: 8px 10px;\n  border-radius: 6px;\n  border: 1px solid #303642;\n  background: #0f1117;\n  color: #fff;\n  box-sizing: border-box;\n}\nul {\n  margin: 12px 0 0;\n  padding-left: 18px;\n}\n`
+      },
+      {
+        name: 'app.js',
+        type: 'file',
+        language: 'javascript',
+        content: `const items = ['Aarav', 'Priya', 'Riya', 'Kabir', 'Ishant', 'Neha'];\nconst input = document.getElementById('search');\nconst list = document.getElementById('results');\n\nfunction render(query = '') {\n  const q = query.trim().toLowerCase();\n  const filtered = items.filter((n) => n.toLowerCase().includes(q));\n  list.innerHTML = filtered.map((n) => '<li>' + n + '</li>').join('') || '<li>No match</li>';\n}\n\ninput?.addEventListener('input', (e) => render(e.target.value));\nrender();\nconsole.log('UI initialized with', items.length, 'items');\n`
+      }
+    ]
+  },
+  blank: {
+    promptMarkdown: '## Coding Challenge\n\nWrite your problem prompt here. You can update it live during the interview.',
+    files: [
+      {
+        name: 'main.js',
+        type: 'file',
+        language: 'javascript',
+        content: `// Start coding here\nconsole.log('Ready for interview!');\n`
+      }
+    ]
+  }
+};
+
+const MAX_FREE_INTERVIEWS = 10;
+
+const appendInterviewActivity = async (
+  roomId: string,
+  interviewerId: unknown,
+  eventType: string,
+  message: string,
+  actorName: string
+) => {
+  try {
+    const entry = {
+      id: crypto.randomUUID(),
+      eventType,
+      message,
+      actorName,
+      timestamp: new Date()
+    };
+    await InterviewEvaluationModel.findOneAndUpdate(
+      { roomId },
+      {
+        $setOnInsert: { interviewerId: getRoomCreatorId(interviewerId) || interviewerId },
+        $push: { activityLog: { $each: [entry], $slice: -200 } }
+      },
+      { upsert: true }
+    );
+    return entry;
+  } catch (err) {
+    console.warn('Failed to log interview activity:', err);
+    return null;
+  }
+};
+
+const broadcastToRoom = (
+  roomId: string,
+  payload: Record<string, unknown>,
+  options?: { ownersOnly?: boolean }
+) => {
+  const roomClients = rooms.get(roomId);
+  if (!roomClients) return;
+  const serialized = JSON.stringify(payload);
+  roomClients.forEach((userData, client) => {
+    if (options?.ownersOnly && !userData.isOwner) return;
+    if (client.readyState === WebSocket.OPEN) {
+      client.send(serialized);
+    }
+  });
+};
+
+let wandboxCompilersCache: { fetchedAt: number; list: Array<{ name: string; language: string }> } | null = null;
+
+const WANDBOX_FALLBACK_COMPILERS: Record<string, string> = {
+  python: 'cpython-3.12.7',
+  javascript: 'nodejs-20.17.0',
+  typescript: 'typescript-5.6.2',
+  cpp: 'gcc-head',
+  c: 'gcc-head-c',
+  java: 'openjdk-jdk-22+36',
+  go: 'go-1.23.2',
+  rust: 'rust-1.82.0'
+};
+
+const resolveWandboxCompiler = async (lang: string): Promise<string> => {
+  const normalized = lang.toLowerCase();
+  if (!wandboxCompilersCache || Date.now() - wandboxCompilersCache.fetchedAt > 6 * 60 * 60 * 1000) {
+    try {
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), 5000);
+      const listRes = await fetch('https://wandbox.org/api/list.json', { signal: controller.signal });
+      clearTimeout(timeout);
+      if (listRes.ok) {
+        const raw = (await listRes.json()) as Array<{ name?: string; language?: string }>;
+        wandboxCompilersCache = {
+          fetchedAt: Date.now(),
+          list: raw
+            .filter((item) => typeof item.name === 'string' && typeof item.language === 'string')
+            .map((item) => ({ name: item.name!, language: item.language! }))
+        };
+      }
+    } catch {
+      // keep fallback
+    }
+  }
+
+  const list = wandboxCompilersCache?.list || [];
+  if (list.length > 0) {
+    const findMatch = (pred: (item: { name: string; language: string }) => boolean) => list.find(pred)?.name;
+    if (normalized === 'python' || normalized === 'py') {
+      return findMatch((c) => c.name.startsWith('cpython-3.')) || findMatch((c) => c.language.toLowerCase() === 'python') || WANDBOX_FALLBACK_COMPILERS.python;
+    }
+    if (normalized === 'javascript' || normalized === 'js') {
+      return findMatch((c) => c.name.startsWith('nodejs-2')) || findMatch((c) => c.name.startsWith('nodejs-')) || WANDBOX_FALLBACK_COMPILERS.javascript;
+    }
+    if (normalized === 'typescript' || normalized === 'ts') {
+      return findMatch((c) => c.name.startsWith('typescript-')) || WANDBOX_FALLBACK_COMPILERS.typescript;
+    }
+    if (normalized === 'cpp' || normalized === 'c++') {
+      return findMatch((c) => /^gcc-\d/.test(c.name) && !c.name.endsWith('-c')) || findMatch((c) => c.name === 'gcc-head') || WANDBOX_FALLBACK_COMPILERS.cpp;
+    }
+    if (normalized === 'c') {
+      return findMatch((c) => /^gcc-\d.*-c$/.test(c.name)) || findMatch((c) => c.name === 'gcc-head-c') || WANDBOX_FALLBACK_COMPILERS.c;
+    }
+    if (normalized === 'java') {
+      return findMatch((c) => c.name.startsWith('openjdk-')) || findMatch((c) => c.language.toLowerCase() === 'java') || WANDBOX_FALLBACK_COMPILERS.java;
+    }
+    if (normalized === 'go') {
+      return findMatch((c) => c.name.startsWith('go-')) || WANDBOX_FALLBACK_COMPILERS.go;
+    }
+    if (normalized === 'rust' || normalized === 'rs') {
+      return findMatch((c) => c.name.startsWith('rust-')) || WANDBOX_FALLBACK_COMPILERS.rust;
+    }
+  }
+
+  return WANDBOX_FALLBACK_COMPILERS[normalized] || WANDBOX_FALLBACK_COMPILERS.python;
+};
+
+app.post('/api/interviews', requireAuth, requireNonGuest, async (req: AuthenticatedRequest, res) => {
+  try {
+    const [existingInterviewCount, quotaInfo, settings] = await Promise.all([
+      RoomModel.countDocuments({ createdBy: req.user!.userId, mode: 'interview' }),
+      ensureUserReferralAndLimit(req.user!.userId),
+      getSystemSettings()
+    ]);
+    if (settings.maintenanceMode && !quotaInfo.isAdmin) {
+      res.status(503).json({ error: 'CoSync is currently in maintenance mode.', maintenanceMode: true });
+      return;
+    }
+    if (settings.pauseRoomCreation && !quotaInfo.isAdmin) {
+      res.status(403).json({ error: 'Creating new rooms is temporarily paused.' });
+      return;
+    }
+    if (!quotaInfo.isPlus && existingInterviewCount >= MAX_FREE_INTERVIEWS) {
+      res.status(403).json({ error: `Free plan allows up to ${MAX_FREE_INTERVIEWS} interview rooms. Archive or delete an older interview first.` });
+      return;
+    }
+
+    const rawName = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
+    if (!rawName) {
+      res.status(400).json({ error: 'Interview title is required.' });
+      return;
+    }
+    if (!WORKSPACE_NAME_REGEX.test(rawName)) {
+      res.status(400).json({ error: 'Interview title can only contain letters, numbers, spaces, hyphens, and underscores.' });
+      return;
+    }
+
+    const templateKind = typeof req.body?.templateKind === 'string' && req.body.templateKind in INTERVIEW_TEMPLATES
+      ? req.body.templateKind
+      : 'js-dsa';
+    const templateDef = INTERVIEW_TEMPLATES[templateKind];
+    const durationMinutes = Math.max(0, Math.min(240, Number(req.body?.durationMinutes ?? 45) || 0));
+    const requireLobby = req.body?.requireLobby !== false;
+    const allowGuestJoin = req.body?.allowGuestJoin !== false;
+    const candidateName = typeof req.body?.candidateName === 'string' ? req.body.candidateName.trim().slice(0, 60) : '';
+    const promptMarkdown = typeof req.body?.promptMarkdown === 'string'
+      ? req.body.promptMarkdown
+      : templateDef.promptMarkdown;
+    const invitedEmails = Array.isArray(req.body?.invitedEmails)
+      ? req.body.invitedEmails
+          .filter((e: unknown) => typeof e === 'string' && e.trim().includes('@'))
+          .map((e: string) => e.trim().toLowerCase())
+      : [];
+    const shareVisibility = req.body?.shareVisibility === 'invited' || invitedEmails.length > 0 ? 'invited' : 'signed-in';
+
+    const incomingFiles = Array.isArray(req.body?.files) && req.body.files.length > 0
+      ? req.body.files
+      : templateDef.files;
+
+    const sanitizedFiles: Array<{ id: string; name: string; type: 'file' | 'folder'; language: string; content: string }> = [];
+    let totalBytes = 0;
+    for (const item of incomingFiles) {
+      if (!item || typeof item.name !== 'string') continue;
+      const cleanPath = item.name.trim().replace(/^\/+|\/+$/g, '');
+      if (!cleanPath) continue;
+      const itemType = item.type === 'folder' ? 'folder' : 'file';
+      const content = itemType === 'folder' || typeof item.content !== 'string' ? '' : item.content;
+      if (itemType === 'file') {
+        totalBytes += Buffer.byteLength(content, 'utf8');
+      }
+      sanitizedFiles.push({
+        id: crypto.randomUUID(),
+        name: cleanPath,
+        type: itemType,
+        language: itemType === 'folder' ? 'text' : detectLanguage(cleanPath),
+        content
+      });
+    }
+
+    const createLimitErr = await checkWorkspaceImportLimits(
+      req.user!.userId,
+      null,
+      totalBytes,
+      quotaInfo.isPlus,
+      quotaInfo.limits
+    );
+    if (createLimitErr) {
+      res.status(413).json({ error: createLimitErr });
+      return;
+    }
+
+    const roomId = crypto.randomUUID();
+    const initialStatus = requireLobby ? 'waiting' : 'live';
+    const room = await RoomModel.create({
+      roomId,
+      shareCode: createShareCode(),
+      name: rawName,
+      mode: 'interview',
+      createdBy: req.user!.userId,
+      shareVisibility,
+      shareRole: 'editor',
+      invitedEmails,
+      lastEditedAt: new Date(),
+      interview: {
+        status: initialStatus,
+        durationMinutes,
+        remainingSeconds: durationMinutes * 60,
+        lastResumedAt: initialStatus === 'live' ? new Date() : null,
+        endedAt: null,
+        requireLobby,
+        allowGuestJoin,
+        admittedUserIds: [],
+        promptMarkdown,
+        candidateName,
+        templateKind
+      },
+      files: sanitizedFiles
+    });
+
+    await InterviewEvaluationModel.create({
+      roomId: room.roomId,
+      interviewerId: req.user!.userId,
+      notes: '',
+      ratings: { problemSolving: 0, codeQuality: 0, communication: 0 },
+      recommendation: '',
+      activityLog: [{
+        id: crypto.randomUUID(),
+        eventType: 'session_created',
+        message: `Interview room created (${durationMinutes > 0 ? `${durationMinutes} min` : 'untimed'})`,
+        actorName: req.user!.name,
+        timestamp: new Date()
+      }]
+    });
+
+    await recordAuditLog(
+      req.user!,
+      'interview_create',
+      'workspace',
+      room.roomId,
+      room.name,
+      `Created interview session (${templateKind})`
+    );
+
+    res.status(201).json({
+      room: formatRoomSummary(room)
+    });
+  } catch (error) {
+    console.error('Error creating interview:', error);
+    res.status(500).json({ error: 'Failed to create interview session' });
+  }
+});
+
+app.post('/api/interviews/:roomId/state', requireAuth, requireNonGuest, async (req: AuthenticatedRequest, res) => {
+  try {
+    const roomId = Array.isArray(req.params.roomId) ? req.params.roomId[0] : req.params.roomId;
+    const action = typeof req.body?.action === 'string' ? req.body.action : '';
+    const extraMinutes = Math.max(1, Math.min(60, Number(req.body?.minutes ?? 10) || 10));
+
+    const room = await RoomModel.findOne({ roomId, createdBy: req.user!.userId, mode: 'interview' });
+    if (!room || !room.interview) {
+      res.status(404).json({ error: 'Interview session not found or unauthorized' });
+      return;
+    }
+
+    const currentRemaining = computeInterviewRemainingSeconds(room.interview);
+    let logMsg = '';
+    let eventType = 'session_state';
+
+    if (action === 'start' || action === 'resume') {
+      room.interview.remainingSeconds = room.interview.status === 'waiting' && room.interview.durationMinutes > 0
+        ? (room.interview.remainingSeconds || room.interview.durationMinutes * 60)
+        : currentRemaining;
+      room.interview.status = 'live';
+      room.interview.lastResumedAt = new Date();
+      room.interview.endedAt = null;
+      eventType = action === 'start' ? 'session_started' : 'session_resumed';
+      logMsg = action === 'start' ? 'Interview started' : 'Timer resumed';
+    } else if (action === 'pause') {
+      room.interview.remainingSeconds = currentRemaining;
+      room.interview.status = 'paused';
+      room.interview.lastResumedAt = null;
+      eventType = 'session_paused';
+      logMsg = 'Timer paused';
+    } else if (action === 'extend') {
+      room.interview.durationMinutes = Math.min(300, (room.interview.durationMinutes || 0) + extraMinutes);
+      room.interview.remainingSeconds = currentRemaining + extraMinutes * 60;
+      if (room.interview.status === 'live') {
+        room.interview.lastResumedAt = new Date();
+      }
+      eventType = 'session_extended';
+      logMsg = `Extended timer by +${extraMinutes} min`;
+    } else if (action === 'end') {
+      room.interview.remainingSeconds = currentRemaining;
+      room.interview.status = 'ended';
+      room.interview.lastResumedAt = null;
+      room.interview.endedAt = new Date();
+      eventType = 'session_ended';
+      logMsg = 'Interview ended (editor locked to read-only for candidates)';
+    } else if (action === 'reopen') {
+      room.interview.status = 'paused';
+      room.interview.endedAt = null;
+      eventType = 'session_reopened';
+      logMsg = 'Interview reopened by interviewer';
+    } else {
+      res.status(400).json({ error: 'Invalid interview state action' });
+      return;
+    }
+
+    await room.save();
+    const activityEntry = await appendInterviewActivity(roomId, room.createdBy, eventType, logMsg, req.user!.name);
+
+    const formatted = formatInterviewSummary(room.interview);
+    broadcastToRoom(roomId, {
+      type: 'interview_state',
+      interview: formatted
+    });
+    if (activityEntry) {
+      broadcastToRoom(roomId, { type: 'interview_activity_logged', entry: activityEntry }, { ownersOnly: true });
+    }
+
+    const roomClients = rooms.get(roomId);
+    if (roomClients) {
+      roomClients.forEach((uData) => {
+        if (!uData.isOwner) {
+          uData.role = room.interview?.status === 'ended' || room.shareRole === 'viewer' ? 'viewer' : 'editor';
+        }
+      });
+      broadcastRoomUsers(roomId);
+    }
+
+    res.json({ interview: formatted });
+  } catch (error) {
+    console.error('Interview state update error:', error);
+    res.status(500).json({ error: 'Failed to update interview state' });
+  }
+});
+
+app.post('/api/interviews/:roomId/admit', requireAuth, requireNonGuest, async (req: AuthenticatedRequest, res) => {
+  try {
+    const roomId = Array.isArray(req.params.roomId) ? req.params.roomId[0] : req.params.roomId;
+    const targetUserId = typeof req.body?.userId === 'string' ? req.body.userId.trim() : '';
+    const admitAll = Boolean(req.body?.admitAll);
+
+    const room = await RoomModel.findOne({ roomId, createdBy: req.user!.userId, mode: 'interview' });
+    if (!room || !room.interview) {
+      res.status(404).json({ error: 'Interview session not found or unauthorized' });
+      return;
+    }
+
+    const roomLobby = lobbyClients.get(roomId);
+    const admittedNames: string[] = [];
+    const admittedSet = new Set<string>(Array.isArray(room.interview.admittedUserIds) ? room.interview.admittedUserIds : []);
+
+    if (roomLobby) {
+      roomLobby.forEach((candidate, client) => {
+        if (admitAll || (targetUserId && candidate.userId === targetUserId)) {
+          admittedSet.add(candidate.userId);
+          admittedNames.push(candidate.name);
+          if (client.readyState === WebSocket.OPEN) {
+            client.send(JSON.stringify({ type: 'interview_admitted' }));
+          }
+          roomLobby.delete(client);
+        }
+      });
+    }
+    if (targetUserId) {
+      admittedSet.add(targetUserId);
+    }
+
+    room.interview.admittedUserIds = Array.from(admittedSet);
+    if (room.interview.status === 'waiting') {
+      room.interview.status = 'live';
+      room.interview.remainingSeconds = room.interview.durationMinutes > 0 ? room.interview.durationMinutes * 60 : 0;
+      room.interview.lastResumedAt = new Date();
+    }
+    await room.save();
+
+    const msg = admittedNames.length > 0
+      ? `Admitted ${admittedNames.join(', ')} into interview`
+      : 'Started interview and opened lobby';
+    const activityEntry = await appendInterviewActivity(roomId, room.createdBy, 'candidate_admitted', msg, req.user!.name);
+    const formatted = formatInterviewSummary(room.interview);
+
+    broadcastToRoom(roomId, { type: 'interview_state', interview: formatted });
+    broadcastLobbyUpdate(roomId);
+    if (activityEntry) {
+      broadcastToRoom(roomId, { type: 'interview_activity_logged', entry: activityEntry }, { ownersOnly: true });
+    }
+
+    res.json({ interview: formatted, admittedNames });
+  } catch (error) {
+    console.error('Interview admit error:', error);
+    res.status(500).json({ error: 'Failed to admit candidate' });
+  }
+});
+
+app.post('/api/interviews/:roomId/prompt', requireAuth, requireNonGuest, async (req: AuthenticatedRequest, res) => {
+  try {
+    const roomId = Array.isArray(req.params.roomId) ? req.params.roomId[0] : req.params.roomId;
+    const promptMarkdown = typeof req.body?.promptMarkdown === 'string' ? req.body.promptMarkdown : '';
+
+    const room = await RoomModel.findOne({ roomId, createdBy: req.user!.userId, mode: 'interview' });
+    if (!room || !room.interview) {
+      res.status(404).json({ error: 'Interview session not found or unauthorized' });
+      return;
+    }
+
+    room.interview.promptMarkdown = promptMarkdown;
+    await room.save();
+
+    const activityEntry = await appendInterviewActivity(roomId, room.createdBy, 'prompt_updated', 'Updated interview problem prompt', req.user!.name);
+    broadcastToRoom(roomId, { type: 'interview_prompt_updated', promptMarkdown });
+    if (activityEntry) {
+      broadcastToRoom(roomId, { type: 'interview_activity_logged', entry: activityEntry }, { ownersOnly: true });
+    }
+
+    res.json({ promptMarkdown });
+  } catch (error) {
+    console.error('Interview prompt update error:', error);
+    res.status(500).json({ error: 'Failed to update prompt' });
+  }
+});
+
+app.get('/api/interviews/:roomId/evaluation', requireAuth, requireNonGuest, async (req: AuthenticatedRequest, res) => {
+  try {
+    const roomId = Array.isArray(req.params.roomId) ? req.params.roomId[0] : req.params.roomId;
+    const room = await RoomModel.findOne({ roomId, createdBy: req.user!.userId, mode: 'interview' });
+    if (!room) {
+      res.status(404).json({ error: 'Only the interviewer can view private evaluation notes and review details.' });
+      return;
+    }
+
+    let evaluation = await InterviewEvaluationModel.findOne({ roomId });
+    if (!evaluation) {
+      evaluation = await InterviewEvaluationModel.create({
+        roomId,
+        interviewerId: req.user!.userId
+      });
+    }
+
+    res.json({
+      evaluation: {
+        notes: evaluation.notes || '',
+        ratings: evaluation.ratings || { problemSolving: 0, codeQuality: 0, communication: 0 },
+        recommendation: evaluation.recommendation || '',
+        activityLog: evaluation.activityLog || []
+      },
+      room: {
+        roomId: room.roomId,
+        shareCode: room.shareCode,
+        name: room.name,
+        files: room.files,
+        interview: formatInterviewSummary(room.interview),
+        updatedAt: room.lastEditedAt || room.updatedAt,
+        createdAt: room.get('createdAt')
+      }
+    });
+  } catch (error) {
+    console.error('Fetch interview evaluation error:', error);
+    res.status(500).json({ error: 'Failed to load interview evaluation' });
+  }
+});
+
+app.put('/api/interviews/:roomId/evaluation', requireAuth, requireNonGuest, async (req: AuthenticatedRequest, res) => {
+  try {
+    const roomId = Array.isArray(req.params.roomId) ? req.params.roomId[0] : req.params.roomId;
+    const room = await RoomModel.findOne({ roomId, createdBy: req.user!.userId, mode: 'interview' });
+    if (!room) {
+      res.status(404).json({ error: 'Only the interviewer can update private evaluation notes.' });
+      return;
+    }
+
+    const notes = typeof req.body?.notes === 'string' ? req.body.notes : '';
+    const clampRating = (n: unknown) => Math.max(0, Math.min(5, Math.round(Number(n) || 0)));
+    const ratings = {
+      problemSolving: clampRating(req.body?.ratings?.problemSolving),
+      codeQuality: clampRating(req.body?.ratings?.codeQuality),
+      communication: clampRating(req.body?.ratings?.communication)
+    };
+    const validRecs = new Set(['strong_yes', 'yes', 'neutral', 'no', 'strong_no', '']);
+    const recommendation = validRecs.has(req.body?.recommendation) ? req.body.recommendation : '';
+
+    const evaluation = await InterviewEvaluationModel.findOneAndUpdate(
+      { roomId },
+      {
+        $setOnInsert: { interviewerId: req.user!.userId },
+        $set: { notes, ratings, recommendation }
+      },
+      { new: true, upsert: true }
+    );
+
+    res.json({
+      evaluation: {
+        notes: evaluation.notes || '',
+        ratings: evaluation.ratings || { problemSolving: 0, codeQuality: 0, communication: 0 },
+        recommendation: evaluation.recommendation || '',
+        activityLog: evaluation.activityLog || []
+      }
+    });
+  } catch (error) {
+    console.error('Save interview evaluation error:', error);
+    res.status(500).json({ error: 'Failed to save interview evaluation' });
+  }
+});
+
+app.post('/api/interviews/:roomId/duplicate', requireAuth, requireNonGuest, async (req: AuthenticatedRequest, res) => {
+  try {
+    const [existingInterviewCount, quotaInfo, settings] = await Promise.all([
+      RoomModel.countDocuments({ createdBy: req.user!.userId, mode: 'interview' }),
+      ensureUserReferralAndLimit(req.user!.userId),
+      getSystemSettings()
+    ]);
+    if (settings.maintenanceMode && !quotaInfo.isAdmin) {
+      res.status(503).json({ error: 'CoSync is currently in maintenance mode.', maintenanceMode: true });
+      return;
+    }
+    if (!quotaInfo.isPlus && existingInterviewCount >= MAX_FREE_INTERVIEWS) {
+      res.status(403).json({ error: `Free plan allows up to ${MAX_FREE_INTERVIEWS} interview rooms.` });
+      return;
+    }
+
+    const roomId = Array.isArray(req.params.roomId) ? req.params.roomId[0] : req.params.roomId;
+    const source = await RoomModel.findOne({ roomId, createdBy: req.user!.userId, mode: 'interview' });
+    if (!source) {
+      res.status(404).json({ error: 'Interview session not found' });
+      return;
+    }
+
+    const customName = typeof req.body?.name === 'string' && WORKSPACE_NAME_REGEX.test(req.body.name.trim())
+      ? req.body.name.trim()
+      : `${source.name} copy`.slice(0, 40);
+
+    const clonedFiles = source.files.map((f) => ({
+      id: crypto.randomUUID(),
+      name: f.name,
+      type: f.type,
+      language: f.language,
+      content: f.content
+    }));
+
+    const durationMinutes = Number(source.interview?.durationMinutes ?? 45);
+    const requireLobby = source.interview?.requireLobby !== false;
+    const newRoom = await RoomModel.create({
+      roomId: crypto.randomUUID(),
+      shareCode: createShareCode(),
+      name: customName,
+      mode: 'interview',
+      createdBy: req.user!.userId,
+      shareVisibility: source.shareVisibility || 'signed-in',
+      shareRole: 'editor',
+      invitedEmails: [],
+      lastEditedAt: new Date(),
+      interview: {
+        status: requireLobby ? 'waiting' : 'live',
+        durationMinutes,
+        remainingSeconds: durationMinutes * 60,
+        lastResumedAt: requireLobby ? null : new Date(),
+        endedAt: null,
+        requireLobby,
+        allowGuestJoin: source.interview?.allowGuestJoin !== false,
+        admittedUserIds: [],
+        promptMarkdown: source.interview?.promptMarkdown || '',
+        candidateName: '',
+        templateKind: source.interview?.templateKind || 'js-dsa'
+      },
+      files: clonedFiles
+    });
+
+    await InterviewEvaluationModel.create({
+      roomId: newRoom.roomId,
+      interviewerId: req.user!.userId,
+      notes: '',
+      ratings: { problemSolving: 0, codeQuality: 0, communication: 0 },
+      recommendation: '',
+      activityLog: [{
+        id: crypto.randomUUID(),
+        eventType: 'session_created',
+        message: `Cloned from interview "${source.name}"`,
+        actorName: req.user!.name,
+        timestamp: new Date()
+      }]
+    });
+
+    res.status(201).json({ room: formatRoomSummary(newRoom) });
+  } catch (error) {
+    console.error('Error duplicating interview:', error);
+    res.status(500).json({ error: 'Failed to clone interview' });
+  }
+});
+
+app.post('/api/execute', requireAuth, async (req: AuthenticatedRequest, res) => {
+  try {
+    const language = typeof req.body?.language === 'string' ? req.body.language.trim().toLowerCase() : '';
+    const code = typeof req.body?.code === 'string' ? req.body.code : '';
+    const stdin = typeof req.body?.stdin === 'string' ? req.body.stdin : '';
+    const roomId = typeof req.body?.roomId === 'string' ? req.body.roomId.trim() : '';
+
+    if (!language || !code.trim()) {
+      res.status(400).json({ error: 'Language and non-empty code are required.' });
+      return;
+    }
+    if (Buffer.byteLength(code, 'utf8') > 200 * 1024) {
+      res.status(413).json({ error: 'Code snippet too large to execute (max 200 KB).' });
+      return;
+    }
+
+    if (roomId) {
+      const room = await RoomModel.findOne({ roomId }).select('roomId mode createdBy shareVisibility shareRole invitedEmails interview');
+      if (room) {
+        const access = getUserRoomAccess(room, req.user!);
+        if (!access.allowed) {
+          res.status(403).json({ error: 'Access denied to run code for this room.' });
+          return;
+        }
+        if (room.mode === 'interview') {
+          const entry = await appendInterviewActivity(roomId, room.createdBy, 'code_run', `Executed ${language} code`, req.user!.name);
+          if (entry) {
+            broadcastToRoom(roomId, { type: 'interview_activity_logged', entry }, { ownersOnly: true });
+          }
+        }
+      }
+    }
+
+    const startedAt = Date.now();
+    const compiler = await resolveWandboxCompiler(language);
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 15000);
+
+    const wbRes = await fetch('https://wandbox.org/api/compile.json', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        compiler,
+        code,
+        stdin
+      }),
+      signal: controller.signal
+    });
+    clearTimeout(timeout);
+
+    if (!wbRes.ok) {
+      const text = await wbRes.text().catch(() => '');
+      res.status(502).json({ error: `Code runner returned HTTP ${wbRes.status}${text ? `: ${text.slice(0, 120)}` : ''}` });
+      return;
+    }
+
+    const wbData = (await wbRes.json()) as {
+      status?: string;
+      compiler_output?: string;
+      compiler_error?: string;
+      compiler_message?: string;
+      program_output?: string;
+      program_error?: string;
+      signal?: string;
+    };
+
+    const stdout = [wbData.compiler_output, wbData.program_output].filter(Boolean).join('');
+    const stderr = [wbData.compiler_error, wbData.program_error, wbData.signal ? `Signal: ${wbData.signal}` : ''].filter(Boolean).join('\n');
+    const exitCode = Number(wbData.status ?? (stderr ? 1 : 0));
+
+    res.json({
+      stdout,
+      stderr,
+      exitCode: Number.isNaN(exitCode) ? 0 : exitCode,
+      compiler,
+      durationMs: Date.now() - startedAt,
+      provider: 'wandbox'
+    });
+  } catch (error) {
+    const isAbort = error instanceof Error && error.name === 'AbortError';
+    console.error('Code execution error:', error);
+    res.status(isAbort ? 504 : 500).json({
+      error: isAbort ? 'Code execution timed out (15s limit).' : 'Failed to execute code.'
+    });
+  }
+});
+
 const server = http.createServer(app);
 const wss = new WebSocketServer({ server });
 
@@ -2806,11 +3890,40 @@ interface UserData {
   voiceJoined?: boolean;
   isMuted?: boolean;
   role?: 'editor' | 'viewer';
+  isOwner?: boolean;
+  isGuest?: boolean;
+}
+
+interface LobbyCandidate {
+  id: string;
+  userId: string;
+  name: string;
+  email: string;
+  joinedAt: string;
 }
 
 const rooms = new Map<string, Map<WebSocket, UserData>>();
+const lobbyClients = new Map<string, Map<WebSocket, LobbyCandidate>>();
 const socketUserIds = new Map<WebSocket, string>();
 const pendingSaves = new Map<string, { timer: NodeJS.Timeout; roomId: string; fileId: string; content: string }>();
+
+const getLobbyListForRoom = (roomId: string): LobbyCandidate[] => {
+  const roomLobby = lobbyClients.get(roomId);
+  if (!roomLobby) return [];
+  const deduped = new Map<string, LobbyCandidate>();
+  roomLobby.forEach((entry) => {
+    deduped.set(entry.userId, entry);
+  });
+  return Array.from(deduped.values());
+};
+
+const broadcastLobbyUpdate = (roomId: string) => {
+  const waitingCandidates = getLobbyListForRoom(roomId);
+  broadcastToRoom(roomId, {
+    type: 'interview_lobby_update',
+    waitingCandidates
+  }, { ownersOnly: true });
+};
 
 const disconnectUserSockets = (targetUserId: string, reason = 'Your account has been suspended by an administrator.') => {
   rooms.forEach((roomClients, roomId) => {
@@ -3594,6 +4707,11 @@ wss.on('connection', (ws) => {
       let userName = data.userName || 'User';
       let userPicture = data.userPicture || '';
       let role: 'editor' | 'viewer' = 'editor';
+      let isOwnerUser = false;
+      let isGuestUser = false;
+      let resolvedUserId = '';
+      let resolvedEmail = '';
+      let waitingInLobby = false;
 
       if (!data.token) {
         ws.close();
@@ -3602,30 +4720,10 @@ wss.on('connection', (ws) => {
 
       try {
         const decoded = jwt.verify(data.token, JWT_SECRET) as JwtPayload;
-        const [dbUser, settings, roomDoc] = await Promise.all([
-          UserModel.findById(decoded.userId).select('role email isSuspended name picture'),
+        const [settings, roomDoc] = await Promise.all([
           getSystemSettings(),
-          RoomModel.findOne({ roomId: currentRoom }).select('createdBy shareVisibility shareRole invitedEmails')
+          RoomModel.findOne({ roomId: currentRoom }).select('roomId mode createdBy shareVisibility shareRole invitedEmails interview')
         ]);
-        if (!dbUser) {
-          ws.close();
-          return;
-        }
-        const adminFlag = isAdminRecord(dbUser);
-        if (dbUser.isSuspended && (dbUser.email || '').trim().toLowerCase() !== SUPER_ADMIN_EMAIL) {
-          if (ws.readyState === WebSocket.OPEN) {
-            ws.send(JSON.stringify({ type: 'room_error', error: 'Your account has been suspended.' }));
-          }
-          ws.close();
-          return;
-        }
-        if (settings.maintenanceMode && !adminFlag) {
-          if (ws.readyState === WebSocket.OPEN) {
-            ws.send(JSON.stringify({ type: 'room_error', error: 'CoSync is in maintenance mode.' }));
-          }
-          ws.close();
-          return;
-        }
         if (!roomDoc) {
           if (ws.readyState === WebSocket.OPEN) {
             ws.send(JSON.stringify({ type: 'room_error', error: 'Workspace not found' }));
@@ -3633,21 +4731,106 @@ wss.on('connection', (ws) => {
           ws.close();
           return;
         }
-        userName = dbUser.name || decoded.name || userName;
-        userPicture = dbUser.picture || decoded.picture || userPicture;
-        const access = getUserRoomAccess(roomDoc, { ...decoded, email: dbUser.email, isAdmin: adminFlag });
-        if (!access.allowed) {
-          if (ws.readyState === WebSocket.OPEN) {
-            ws.send(JSON.stringify({ type: 'room_error', error: 'Access denied' }));
+
+        if (decoded.isGuest) {
+          if (settings.maintenanceMode) {
+            if (ws.readyState === WebSocket.OPEN) {
+              ws.send(JSON.stringify({ type: 'room_error', error: 'CoSync is in maintenance mode.' }));
+            }
+            ws.close();
+            return;
           }
-          ws.close();
-          return;
+          const access = getUserRoomAccess(roomDoc, decoded);
+          if (!access.allowed) {
+            if (ws.readyState === WebSocket.OPEN) {
+              ws.send(JSON.stringify({ type: 'room_error', error: 'Guest access denied' }));
+            }
+            ws.close();
+            return;
+          }
+          userName = decoded.name || userName;
+          userPicture = '';
+          role = access.role;
+          isOwnerUser = false;
+          isGuestUser = true;
+          resolvedUserId = decoded.userId;
+          resolvedEmail = decoded.email || '';
+          socketUserIds.set(ws, resolvedUserId);
+        } else {
+          const dbUser = await UserModel.findById(decoded.userId).select('role email isSuspended name picture');
+          if (!dbUser) {
+            ws.close();
+            return;
+          }
+          const adminFlag = isAdminRecord(dbUser);
+          if (dbUser.isSuspended && (dbUser.email || '').trim().toLowerCase() !== SUPER_ADMIN_EMAIL) {
+            if (ws.readyState === WebSocket.OPEN) {
+              ws.send(JSON.stringify({ type: 'room_error', error: 'Your account has been suspended.' }));
+            }
+            ws.close();
+            return;
+          }
+          if (settings.maintenanceMode && !adminFlag) {
+            if (ws.readyState === WebSocket.OPEN) {
+              ws.send(JSON.stringify({ type: 'room_error', error: 'CoSync is in maintenance mode.' }));
+            }
+            ws.close();
+            return;
+          }
+          userName = dbUser.name || decoded.name || userName;
+          userPicture = dbUser.picture || decoded.picture || userPicture;
+          const access = getUserRoomAccess(roomDoc, { ...decoded, email: dbUser.email, isAdmin: adminFlag });
+          if (!access.allowed) {
+            if (ws.readyState === WebSocket.OPEN) {
+              ws.send(JSON.stringify({ type: 'room_error', error: 'Access denied' }));
+            }
+            ws.close();
+            return;
+          }
+          resolvedUserId = dbUser._id.toString();
+          resolvedEmail = dbUser.email || '';
+          socketUserIds.set(ws, resolvedUserId);
+          UserModel.updateOne({ _id: dbUser._id }, { $set: { lastActiveAt: new Date() } }).catch(() => {});
+          role = access.role;
+          isOwnerUser = access.isOwner;
         }
-        socketUserIds.set(ws, dbUser._id.toString());
-        UserModel.updateOne({ _id: dbUser._id }, { $set: { lastActiveAt: new Date() } }).catch(() => {});
-        role = access.role;
+
+        if (roomDoc.mode === 'interview' && !isOwnerUser) {
+          const admittedList = Array.isArray(roomDoc.interview?.admittedUserIds) ? roomDoc.interview!.admittedUserIds : [];
+          if (
+            roomDoc.interview?.requireLobby &&
+            roomDoc.interview?.status !== 'ended' &&
+            !admittedList.includes(resolvedUserId)
+          ) {
+            waitingInLobby = true;
+          }
+        }
       } catch {
         ws.close();
+        return;
+      }
+
+      const existingLobby = lobbyClients.get(currentRoom);
+      if (existingLobby && existingLobby.has(ws)) {
+        existingLobby.delete(ws);
+        broadcastLobbyUpdate(currentRoom);
+      }
+
+      if (waitingInLobby) {
+        if (!lobbyClients.has(currentRoom)) {
+          lobbyClients.set(currentRoom, new Map());
+        }
+        lobbyClients.get(currentRoom)!.set(ws, {
+          id: crypto.randomUUID(),
+          userId: resolvedUserId,
+          name: userName,
+          email: isGuestUser ? 'Guest' : resolvedEmail,
+          joinedAt: new Date().toISOString()
+        });
+        if (ws.readyState === WebSocket.OPEN) {
+          ws.send(JSON.stringify({ type: 'interview_lobby_status', status: 'waiting' }));
+        }
+        broadcastLobbyUpdate(currentRoom);
         return;
       }
 
@@ -3662,7 +4845,9 @@ wss.on('connection', (ws) => {
         picture: userPicture,
         voiceJoined: false,
         isMuted: true,
-        role
+        role,
+        isOwner: isOwnerUser,
+        isGuest: isGuestUser
       };
 
       rooms.get(currentRoom)!.set(ws, userData);
@@ -3671,6 +4856,15 @@ wss.on('connection', (ws) => {
           type: 'welcome',
           selfId: userData.id
         }));
+        if (isOwnerUser) {
+          const waitingCandidates = getLobbyListForRoom(currentRoom);
+          if (waitingCandidates.length > 0) {
+            ws.send(JSON.stringify({
+              type: 'interview_lobby_update',
+              waitingCandidates
+            }));
+          }
+        }
       }
       broadcastRoomUsers(currentRoom);
     }
@@ -3784,10 +4978,33 @@ wss.on('connection', (ws) => {
         });
       }
     }
+    else if (data.type === 'interview_activity') {
+      const roomClients = rooms.get(currentRoom);
+      const sender = roomClients?.get(ws);
+      if (!sender || sender.isOwner) return;
+      const eventType = typeof data.eventType === 'string' ? data.eventType.slice(0, 40) : 'signal';
+      const detail = typeof data.detail === 'string' ? data.detail.slice(0, 160) : 'Candidate activity';
+      const roomDoc = await RoomModel.findOne({ roomId: currentRoom, mode: 'interview' }).select('createdBy');
+      if (roomDoc) {
+        const entry = await appendInterviewActivity(currentRoom, roomDoc.createdBy, eventType, detail, sender.name);
+        if (entry) {
+          broadcastToRoom(currentRoom, { type: 'interview_activity_logged', entry }, { ownersOnly: true });
+        }
+      }
+    }
   });
 
   ws.on('close', () => {
     socketUserIds.delete(ws);
+    if (currentRoom && lobbyClients.has(currentRoom)) {
+      const roomLobby = lobbyClients.get(currentRoom)!;
+      if (roomLobby.delete(ws)) {
+        if (roomLobby.size === 0) {
+          lobbyClients.delete(currentRoom);
+        }
+        broadcastLobbyUpdate(currentRoom);
+      }
+    }
     if (currentRoom && rooms.has(currentRoom)) {
       const roomClients = rooms.get(currentRoom)!;
       roomClients.delete(ws);

@@ -9,6 +9,8 @@ export interface AuthUser {
   role?: 'user' | 'admin';
   plan?: 'free' | 'plus';
   isAdmin?: boolean;
+  isGuest?: boolean;
+  guestRoomId?: string;
   extraWorkspaceSlots?: number;
   referralCode?: string;
   referralBonusWorkspaces?: number;
@@ -21,6 +23,7 @@ interface AuthContextType {
   isAuthLoading: boolean;
   loginWithGoogle: (credential: string) => Promise<void>;
   loginWithGithub: (code: string) => Promise<void>;
+  loginAsGuest: (guestUser: AuthUser, guestToken: string) => void;
   markTourCompleted: () => Promise<void>;
   logout: () => void;
 }
@@ -140,6 +143,13 @@ export const AuthProvider = ({ children }: { children: ReactNode }) => {
     }
   };
 
+  const loginAsGuest = (guestUser: AuthUser, guestToken: string) => {
+    localStorage.setItem('authToken', guestToken);
+    localStorage.setItem('authUser', JSON.stringify(guestUser));
+    setToken(guestToken);
+    setUser(guestUser);
+  };
+
   const logout = () => {
     localStorage.removeItem('authToken');
     localStorage.removeItem('authUser');
@@ -148,7 +158,7 @@ export const AuthProvider = ({ children }: { children: ReactNode }) => {
   };
 
   return (
-    <AuthContext.Provider value={{ user, token, isAuthLoading, loginWithGoogle, loginWithGithub, markTourCompleted, logout }}>
+    <AuthContext.Provider value={{ user, token, isAuthLoading, loginWithGoogle, loginWithGithub, loginAsGuest, markTourCompleted, logout }}>
       {children}
     </AuthContext.Provider>
   );

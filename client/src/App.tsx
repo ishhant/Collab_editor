@@ -7,6 +7,7 @@ import { Home } from './pages/Home';
 import { SignIn } from './pages/SignIn';
 import { LegalPage } from './pages/LegalPage';
 import { Room } from './pages/Room';
+import { InterviewReview } from './pages/InterviewReview';
 import { Join } from './pages/Join';
 import { GithubCallback } from './pages/GithubCallback';
 import { Admin } from './pages/Admin';
@@ -28,6 +29,7 @@ function App() {
                 <Route path="/terms" element={<LegalPage kind="terms" />} />
                 <Route path="/workspace/:roomId" element={<Room />} />
                 <Route path="/room/:roomId" element={<Room />} />
+                <Route path="/interviews/:roomId/review" element={<InterviewReview />} />
                 <Route path="/join/:code" element={<Join />} />
                 <Route path="/github/callback" element={<GithubCallback />} />
                 <Route path="/admin" element={<Admin />} />

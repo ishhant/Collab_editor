@@ -10,6 +10,7 @@ import { OnboardingTour } from '../components/OnboardingTour';
 import type { TourStep } from '../components/OnboardingTour';
 import { CustomSelect } from '../components/CustomSelect';
 import { ThemeModeToggle } from '../components/ThemeModeToggle';
+import { CreateInterviewModal } from '../components/CreateInterviewModal';
 import { useToast } from '../components/Toast';
 import { formatBytes, formatRelativeTime } from '../utils/format';
 import {
@@ -42,13 +43,27 @@ import {
   FolderIcon,
   UsersIcon,
   CompassIcon,
-  LinkIcon
+  LinkIcon,
+  ClockIcon,
+  ClipboardIcon
 } from '../components/Icons';
+
+interface InterviewMeta {
+  status: 'waiting' | 'live' | 'paused' | 'ended';
+  durationMinutes: number;
+  remainingSeconds: number;
+  requireLobby: boolean;
+  allowGuestJoin: boolean;
+  candidateName?: string;
+  templateKind?: string;
+}
 
 interface WorkspaceSummary {
   roomId: string;
   shareCode?: string;
   name: string;
+  mode?: 'workspace' | 'interview';
+  interview?: InterviewMeta;
   ownerName?: string;
   githubRepo?: string;
   githubBranch?: string;
@@ -224,6 +239,10 @@ export const Home = () => {
 
   const [workspaces, setWorkspaces] = useState<WorkspaceSummary[]>([]);
   const [sharedWorkspaces, setSharedWorkspaces] = useState<SharedWorkspaceSummary[]>([]);
+  const [interviews, setInterviews] = useState<WorkspaceSummary[]>([]);
+  const [joinedInterviews, setJoinedInterviews] = useState<SharedWorkspaceSummary[]>([]);
+  const [showCreateInterviewModal, setShowCreateInterviewModal] = useState(false);
+  const [interviewSubFilter, setInterviewSubFilter] = useState<'active' | 'completed' | 'joined'>('active');
   const [roomsLoadedOnce, setRoomsLoadedOnce] = useState(false);
   const [baseWorkspacesLimit, setBaseWorkspacesLimit] = useState(2);
   const [maxWorkspaces, setMaxWorkspaces] = useState(2);
@@ -240,6 +259,7 @@ export const Home = () => {
         setShowPlansModal(false);
         setShowJoinModal(false);
         setShowCreateModal(false);
+        setShowCreateInterviewModal(false);
       }
     };
     window.addEventListener('keydown', onKeyDown);
@@ -269,9 +289,11 @@ export const Home = () => {
   const [isLaunchingSample, setIsLaunchingSample] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
   const [sortBy, setSortBy] = useState<'updated' | 'name'>('updated');
-  const [activeNav, setActiveNav] = useState<'workspaces' | 'shared' | 'settings'>(() => {
+  const [activeNav, setActiveNav] = useState<'workspaces' | 'shared' | 'interviews' | 'settings'>(() => {
     const tab = new URLSearchParams(window.location.search).get('tab');
-    return tab === 'settings' ? 'settings' : 'workspaces';
+    if (tab === 'settings') return 'settings';
+    if (tab === 'interviews') return 'interviews';
+    return 'workspaces';
   });
   const [sourceFilter, setSourceFilter] = useState<'all' | 'github' | 'local' | 'archived'>('all');
   const [showJoinModal, setShowJoinModal] = useState(false);
@@ -342,10 +364,20 @@ export const Home = () => {
   const showDashboardSkeleton = isAuthLoading || (Boolean(user && token) && !roomsLoadedOnce);
 
   useEffect(() => {
-    if (user) {
-      document.title = 'Workspaces · CoSync';
+    if (user?.isGuest) {
+      if (user.guestRoomId) {
+        navigate(`/workspace/${user.guestRoomId}`, { replace: true });
+      } else {
+        logout();
+      }
     }
-  }, [user]);
+  }, [user, navigate, logout]);
+
+  useEffect(() => {
+    if (user && !user.isGuest) {
+      document.title = activeNav === 'interviews' ? 'Interviews · CoSync' : 'Workspaces · CoSync';
+    }
+  }, [user, activeNav]);
 
   useEffect(() => {
     setNameTouched(false);
@@ -432,6 +464,8 @@ export const Home = () => {
         setMaintenanceError('');
         setWorkspaces(data.rooms || []);
         setSharedWorkspaces(Array.isArray(data.sharedRooms) ? data.sharedRooms : []);
+        setInterviews(Array.isArray(data.interviews) ? data.interviews : []);
+        setJoinedInterviews(Array.isArray(data.joinedInterviews) ? data.joinedInterviews : []);
         if (typeof data.totalStorageBytes === 'number') setTotalStorageBytes(data.totalStorageBytes);
         if (typeof data.totalStorageLimitBytes === 'number') setTotalStorageLimitBytes(data.totalStorageLimitBytes);
         if (typeof data.baseWorkspacesLimit === 'number') setBaseWorkspacesLimit(data.baseWorkspacesLimit);
@@ -1037,10 +1071,33 @@ export const Home = () => {
         throw new Error(data.error || 'Failed to delete workspace');
       }
       setWorkspaces(prev => prev.filter(w => w.roomId !== target.roomId));
+      setInterviews(prev => prev.filter(w => w.roomId !== target.roomId));
       setTotalStorageBytes(prev => Math.max(0, prev - (target.totalBytes || 0)));
-      showToast('Workspace deleted');
+      showToast(target.mode === 'interview' ? 'Interview deleted' : 'Workspace deleted');
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Failed to delete workspace', 'error');
+    }
+  };
+
+  const handleDuplicateInterview = async (roomId: string) => {
+    if (!token) return;
+    try {
+      const res = await fetch(`${API_URL}/api/interviews/${roomId}/duplicate`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`
+        },
+        body: JSON.stringify({})
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Failed to clone interview');
+      if (data.room) {
+        setInterviews((prev) => [data.room, ...prev]);
+        showToast('Interview cloned as fresh template');
+      }
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Failed to clone interview', 'error');
     }
   };
 
@@ -1305,7 +1362,8 @@ export const Home = () => {
                 <nav style={{ display: 'flex', alignItems: 'center', gap: '22px' }}>
                   {[
                     { id: 'workspaces' as const, label: 'Workspaces', icon: <FolderIcon size={15} /> },
-                    { id: 'shared' as const, label: 'Shared with me', icon: <UsersIcon size={15} /> }
+                    { id: 'shared' as const, label: 'Shared with me', icon: <UsersIcon size={15} /> },
+                    { id: 'interviews' as const, label: 'Interviews', icon: <ClipboardIcon size={15} /> }
                   ].map((item) => {
                     const isActive = activeNav === item.id;
                     return (
@@ -1393,23 +1451,36 @@ export const Home = () => {
                     >
                       Join
                     </button>
-                    <button
-                      data-tour="tour-create"
-                      onClick={() => openCreateModal('empty', 'blank')}
-                      disabled={showDashboardSkeleton || isLimitReached || creationBlocked}
-                      title={
-                        creationBlocked
-                          ? 'Workspace creation is temporarily paused'
-                          : isLimitReached
-                            ? `Maximum ${maxWorkspaces} workspaces reached — delete one or invite a friend for +1 slot`
-                            : 'Create or import a workspace'
-                      }
-                      className="cs-btn-primary"
-                      style={{ height: '36px', padding: '0 14px', fontSize: '13px' }}
-                    >
-                      <PlusIcon size={15} />
-                      <span>New workspace</span>
-                    </button>
+                    {activeNav === 'interviews' ? (
+                      <button
+                        type="button"
+                        onClick={() => setShowCreateInterviewModal(true)}
+                        disabled={showDashboardSkeleton || creationBlocked}
+                        className="cs-btn-primary"
+                        style={{ height: '36px', padding: '0 14px', fontSize: '13px' }}
+                      >
+                        <PlusIcon size={15} />
+                        <span>New interview</span>
+                      </button>
+                    ) : (
+                      <button
+                        data-tour="tour-create"
+                        onClick={() => openCreateModal('empty', 'blank')}
+                        disabled={showDashboardSkeleton || isLimitReached || creationBlocked}
+                        title={
+                          creationBlocked
+                            ? 'Workspace creation is temporarily paused'
+                            : isLimitReached
+                              ? `Maximum ${maxWorkspaces} workspaces reached — delete one or invite a friend for +1 slot`
+                              : 'Create or import a workspace'
+                        }
+                        className="cs-btn-primary"
+                        style={{ height: '36px', padding: '0 14px', fontSize: '13px' }}
+                      >
+                        <PlusIcon size={15} />
+                        <span>New workspace</span>
+                      </button>
+                    )}
                   </div>
                 )}
               </div>
@@ -1524,7 +1595,189 @@ export const Home = () => {
                     </button>
                   </div>
                 </div>
-              ) : activeNav === 'shared' ? (
+              ) : activeNav === 'interviews' ? (() => {
+                const q = searchQuery.trim().toLowerCase();
+                const ownedFiltered = interviews.filter((iv) => !q || iv.name.toLowerCase().includes(q) || (iv.interview?.candidateName || '').toLowerCase().includes(q));
+                const activeList = ownedFiltered.filter((iv) => iv.interview?.status !== 'ended');
+                const completedList = ownedFiltered.filter((iv) => iv.interview?.status === 'ended');
+                const joinedList = joinedInterviews.filter((iv) => !q || iv.name.toLowerCase().includes(q) || (iv.ownerName || '').toLowerCase().includes(q));
+                const visibleList = interviewSubFilter === 'completed'
+                  ? completedList
+                  : interviewSubFilter === 'joined'
+                    ? joinedList
+                    : activeList;
+
+                const statusBadgeStyle = (status?: string) => {
+                  if (status === 'live') return { dot: 'var(--success-dot)', label: 'Live' };
+                  if (status === 'paused') return { dot: 'var(--warning-dot)', label: 'Paused' };
+                  if (status === 'ended') return { dot: 'var(--text-secondary)', label: 'Ended' };
+                  return { dot: 'var(--accent)', label: 'Waiting room' };
+                };
+
+                return (
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: '14px' }}>
+                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '10px' }}>
+                      <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap' }}>
+                        {[
+                          { id: 'active' as const, label: `Active & Waiting (${activeList.length})` },
+                          { id: 'completed' as const, label: `Completed (${completedList.length})` },
+                          { id: 'joined' as const, label: `Joined as Candidate (${joinedList.length})` }
+                        ].map((tab) => (
+                          <button
+                            key={tab.id}
+                            type="button"
+                            onClick={() => setInterviewSubFilter(tab.id)}
+                            className={interviewSubFilter === tab.id ? 'cs-btn-primary' : 'cs-btn-secondary'}
+                            style={{ height: '32px', padding: '0 12px', fontSize: '12.5px' }}
+                          >
+                            {tab.label}
+                          </button>
+                        ))}
+                      </div>
+                      <span style={{ fontSize: '12px', color: 'var(--text-secondary)' }}>
+                        Separate from regular Workspaces · Supports Guest + OAuth candidates
+                      </span>
+                    </div>
+
+                    {showDashboardSkeleton ? (
+                      <div className="cs-card" style={{ display: 'flex', flexDirection: 'column' }}>
+                        {[0, 1].map((n) => (
+                          <div key={n} style={{ height: '70px', padding: '0 16px', display: 'flex', alignItems: 'center', gap: '16px', borderBottom: n === 0 ? '1px solid var(--border)' : 'none' }}>
+                            <div className="cs-skeleton" style={{ height: '16px', width: '210px' }} />
+                            <div className="cs-skeleton" style={{ height: '14px', width: '90px', marginLeft: 'auto' }} />
+                          </div>
+                        ))}
+                      </div>
+                    ) : visibleList.length === 0 ? (
+                      <div className="cs-card" style={{ padding: '44px 24px', textAlign: 'center', display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '12px' }}>
+                        <div style={{ fontSize: '15px', fontWeight: 600, color: 'var(--text)' }}>
+                          {interviewSubFilter === 'completed'
+                            ? 'No completed interviews yet'
+                            : interviewSubFilter === 'joined'
+                              ? 'You have not joined any interviews as a candidate'
+                              : 'No active interview rooms'}
+                        </div>
+                        <div style={{ fontSize: '13px', color: 'var(--text-secondary)', maxWidth: '460px', lineHeight: 1.5 }}>
+                          {interviewSubFilter === 'joined'
+                            ? 'Open an invite link or click Join above with the interview code.'
+                            : 'Create a dedicated interview room with waiting lobby, synced timer, live prompt, multi-language code runner, and private interviewer notes.'}
+                        </div>
+                        {interviewSubFilter === 'active' && (
+                          <button
+                            type="button"
+                            onClick={() => setShowCreateInterviewModal(true)}
+                            className="cs-btn-primary"
+                            style={{ height: '36px', padding: '0 16px', fontSize: '13px' }}
+                          >
+                            <PlusIcon size={15} />
+                            <span>Create interview room</span>
+                          </button>
+                        )}
+                      </div>
+                    ) : (
+                      <div className="cs-card" style={{ display: 'flex', flexDirection: 'column' }}>
+                        {visibleList.map((iv, idx) => {
+                          const isLast = idx === visibleList.length - 1;
+                          const badge = statusBadgeStyle(iv.interview?.status);
+                          const isOwnedRow = interviewSubFilter !== 'joined';
+                          return (
+                            <div
+                              key={iv.roomId}
+                              onClick={() => navigate(`/workspace/${iv.roomId}`, { state: { roomName: iv.name, shareCode: iv.shareCode } })}
+                              className="cs-list-row"
+                              style={{
+                                padding: '14px 16px',
+                                cursor: 'pointer',
+                                borderBottom: isLast ? 'none' : '1px solid var(--border)',
+                                borderRadius: idx === 0 && isLast ? '8px' : idx === 0 ? '8px 8px 0 0' : isLast ? '0 0 8px 8px' : 0,
+                                display: 'flex',
+                                alignItems: 'center',
+                                justifyContent: 'space-between',
+                                flexWrap: 'wrap',
+                                gap: '12px'
+                              }}
+                            >
+                              <div style={{ display: 'flex', flexDirection: 'column', gap: '4px', minWidth: '200px' }}>
+                                <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                                  <span className="cs-ws-name-link" style={{ fontSize: '14px', fontWeight: 600 }}>
+                                    {iv.name}
+                                  </span>
+                                  <span className="cs-pill" style={{ fontSize: '11.5px' }}>
+                                    <span style={{ width: '6px', height: '6px', borderRadius: '50%', backgroundColor: badge.dot }} />
+                                    {badge.label}
+                                  </span>
+                                  {iv.interview?.durationMinutes ? (
+                                    <span style={{ fontSize: '12px', color: 'var(--text-secondary)', display: 'inline-flex', alignItems: 'center', gap: '4px' }}>
+                                      <ClockIcon size={12} />
+                                      {iv.interview.durationMinutes}m
+                                    </span>
+                                  ) : null}
+                                </div>
+                                <div style={{ fontSize: '12.5px', color: 'var(--text-secondary)' }}>
+                                  {isOwnedRow
+                                    ? `${iv.interview?.candidateName ? `Candidate: ${iv.interview.candidateName} · ` : ''}${iv.interview?.allowGuestJoin ? 'Guest + OAuth' : 'OAuth only'} · Updated ${formatRelativeTime(iv.updatedAt)}`
+                                    : `Interviewer: ${'ownerName' in iv && iv.ownerName ? iv.ownerName : 'Host'} · Updated ${formatRelativeTime(iv.updatedAt)}`}
+                                </div>
+                              </div>
+
+                              <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }} onClick={(e) => e.stopPropagation()}>
+                                {isOwnedRow && (
+                                  <>
+                                    <button
+                                      type="button"
+                                      onClick={() => handleCopyLink(iv)}
+                                      className="cs-btn-secondary"
+                                      style={{ height: '30px', padding: '0 10px', fontSize: '12px' }}
+                                    >
+                                      {copiedId === iv.roomId ? <CheckIcon size={13} /> : <CopyIcon size={13} />}
+                                      <span>{copiedId === iv.roomId ? 'Copied' : 'Copy invite'}</span>
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => navigate(`/interviews/${iv.roomId}/review`)}
+                                      className="cs-btn-secondary"
+                                      style={{ height: '30px', padding: '0 10px', fontSize: '12px' }}
+                                    >
+                                      Review & Notes
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => handleDuplicateInterview(iv.roomId)}
+                                      className="cs-btn-secondary"
+                                      style={{ height: '30px', padding: '0 10px', fontSize: '12px' }}
+                                      title="Clone as fresh interview template"
+                                    >
+                                      Clone
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => setDeleteTarget(iv)}
+                                      className="cs-btn-ghost"
+                                      style={{ height: '30px', padding: '0 8px', color: 'var(--danger-text)' }}
+                                      aria-label={`Delete ${iv.name}`}
+                                    >
+                                      <TrashIcon size={14} />
+                                    </button>
+                                  </>
+                                )}
+                                <button
+                                  type="button"
+                                  onClick={() => navigate(`/workspace/${iv.roomId}`, { state: { roomName: iv.name, shareCode: iv.shareCode } })}
+                                  className="cs-btn-primary"
+                                  style={{ height: '30px', padding: '0 12px', fontSize: '12px' }}
+                                >
+                                  <span>{iv.interview?.status === 'ended' ? 'View' : 'Open'}</span>
+                                  <ArrowRightIcon size={13} />
+                                </button>
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+                );
+              })() : activeNav === 'shared' ? (
                 showDashboardSkeleton ? (
                   <div className="cs-card" style={{ display: 'flex', flexDirection: 'column' }}>
                     {[0, 1].map((n) => (
@@ -3092,6 +3345,26 @@ export const Home = () => {
             </div>
           </div>
         </div>
+      )}
+
+      {token && (
+        <CreateInterviewModal
+          open={showCreateInterviewModal}
+          token={token}
+          onClose={() => setShowCreateInterviewModal(false)}
+          onCreated={(room, action) => {
+            setShowCreateInterviewModal(false);
+            setInterviews((prev) => [room as WorkspaceSummary, ...prev]);
+            const shareUrl = `${window.location.origin}/join/${room.shareCode || room.roomId}`;
+            navigator.clipboard.writeText(shareUrl).catch(() => {});
+            if (action === 'open') {
+              showToast('Interview room ready — invite link copied');
+              navigate(`/workspace/${room.roomId}`, { state: { roomName: room.name, shareCode: room.shareCode } });
+            } else {
+              showToast('Interview created and invite link copied to clipboard');
+            }
+          }}
+        />
       )}
     </div>
   );

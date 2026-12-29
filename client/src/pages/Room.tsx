@@ -20,6 +20,9 @@ import {
 } from '../utils/localBridge';
 import type { LocalDirectoryHandle, LocalBridgeCacheEntry } from '../utils/localBridge';
 import { Editor } from '../components/Editor';
+import { CodeRunnerPanel } from '../components/CodeRunnerPanel';
+import { InterviewPanel } from '../components/InterviewPanel';
+import type { InterviewActivityEntry } from '../components/InterviewPanel';
 import { ConfirmModal } from '../components/ConfirmModal';
 import { OnboardingTour } from '../components/OnboardingTour';
 import type { TourStep } from '../components/OnboardingTour';
@@ -43,6 +46,13 @@ import {
   EyeIcon,
   CodeIcon,
   ArrowLeftIcon,
+  ClockIcon,
+  PlayIcon,
+  PauseIcon,
+  LockIcon,
+  ClipboardIcon,
+  UserCheckIcon,
+  TerminalIcon,
   ArrowRightIcon,
   ChevronDownIcon,
   LinkIcon
@@ -199,6 +209,25 @@ export const Room = () => {
   const [shareVisibility, setShareVisibility] = useState<'signed-in' | 'invited' | null>(null);
   const [shareRole, setShareRole] = useState<'editor' | 'viewer' | null>(null);
   const [invitedEmails, setInvitedEmails] = useState<string[]>([]);
+
+  const [roomMode, setRoomMode] = useState<'workspace' | 'interview'>('workspace');
+  const [lobbyStatus, setLobbyStatus] = useState<'admitted' | 'waiting'>('admitted');
+  const [interviewState, setInterviewState] = useState<{
+    status: 'waiting' | 'live' | 'paused' | 'ended';
+    durationMinutes: number;
+    remainingSeconds: number;
+    lastResumedAt?: string | null;
+    requireLobby: boolean;
+    allowGuestJoin: boolean;
+    promptMarkdown: string;
+    candidateName?: string;
+  } | null>(null);
+  const [displayRemainingSec, setDisplayRemainingSec] = useState<number>(0);
+  const [waitingCandidates, setWaitingCandidates] = useState<Array<{ id: string; userId: string; name: string; email: string; joinedAt: string }>>([]);
+  const [liveActivity, setLiveActivity] = useState<InterviewActivityEntry[]>([]);
+  const [showRunnerPanel, setShowRunnerPanel] = useState<boolean>(false);
+  const [showInterviewPanel, setShowInterviewPanel] = useState<boolean>(false);
+  const [isUpdatingInterview, setIsUpdatingInterview] = useState<boolean>(false);
 
   const [openTabIds, setOpenTabIds] = useState<string[]>([]);
   const [activeFileId, setActiveFileId] = useState<string>('');
@@ -432,12 +461,16 @@ export const Room = () => {
               Authorization: `Bearer ${token}`
             }
           }),
-          fetch(`${API_URL}/api/github/status`, {
-            headers: { Authorization: `Bearer ${token}` }
-          }).catch(() => null),
-          fetch(`${API_URL}/api/rooms`, {
-            headers: { Authorization: `Bearer ${token}` }
-          }).catch(() => null)
+          user?.isGuest
+            ? Promise.resolve(null)
+            : fetch(`${API_URL}/api/github/status`, {
+                headers: { Authorization: `Bearer ${token}` }
+              }).catch(() => null),
+          user?.isGuest
+            ? Promise.resolve(null)
+            : fetch(`${API_URL}/api/rooms`, {
+                headers: { Authorization: `Bearer ${token}` }
+              }).catch(() => null)
         ]);
         if (ghStatusRes && ghStatusRes.ok) {
           const ghData = await ghStatusRes.json().catch(() => null);
@@ -494,6 +527,22 @@ export const Room = () => {
         setShareRole(data.shareRole === 'editor' ? 'editor' : 'viewer');
         setInvitedEmails(Array.isArray(data.invitedEmails) ? data.invitedEmails : []);
         setPermissionsLoaded(true);
+
+        const nextMode = data.mode === 'interview' ? 'interview' : 'workspace';
+        setRoomMode(nextMode);
+        if (nextMode === 'interview' && data.interview) {
+          setInterviewState(data.interview);
+          setDisplayRemainingSec(Number(data.interview.remainingSeconds || 0));
+          const nextLobby = data.lobbyStatus === 'waiting' ? 'waiting' : 'admitted';
+          setLobbyStatus(nextLobby);
+          if (nextLobby === 'admitted') {
+            setShowInterviewPanel(true);
+            setShowRunnerPanel(true);
+          }
+        } else {
+          setInterviewState(null);
+          setLobbyStatus('admitted');
+        }
 
         const loadedFiles: FileItem[] = data.files || [];
         setFiles(loadedFiles);
@@ -638,7 +687,37 @@ export const Room = () => {
           fetchGitStatusRef.current?.();
         } else if (data.type === 'file_saved') {
           fetchGitStatusRef.current?.();
-        } else if (data.type === 'user_typing') {
+          } else if (data.type === 'interview_lobby_status') {
+            setLobbyStatus(data.status === 'waiting' ? 'waiting' : 'admitted');
+          } else if (data.type === 'interview_lobby_update') {
+            setWaitingCandidates(Array.isArray(data.waitingCandidates) ? data.waitingCandidates : []);
+          } else if (data.type === 'interview_admitted') {
+            setLobbyStatus('admitted');
+            setShowInterviewPanel(true);
+            setShowRunnerPanel(true);
+            fetchRoomData();
+            if (ws.readyState === WebSocket.OPEN) {
+              ws.send(JSON.stringify({
+                type: 'join',
+                roomId,
+                token,
+                userName: user?.name || 'User',
+                userPicture: user?.picture || ''
+              }));
+            }
+          } else if (data.type === 'interview_state' && data.interview) {
+            setInterviewState(data.interview);
+            setDisplayRemainingSec(Number(data.interview.remainingSeconds || 0));
+            if (data.interview.status === 'ended' && !isOwner) {
+              setUserRole('viewer');
+            } else if (data.interview.status !== 'ended' && !isOwner && shareRole === 'editor') {
+              setUserRole('editor');
+            }
+          } else if (data.type === 'interview_prompt_updated') {
+            setInterviewState((prev) => (prev ? { ...prev, promptMarkdown: data.promptMarkdown || '' } : prev));
+          } else if (data.type === 'interview_activity_logged' && data.entry) {
+            setLiveActivity((prev) => [...prev.slice(-149), data.entry]);
+          } else if (data.type === 'user_typing') {
           const targetFileId: string = data.fileId;
           const typerName: string = data.userName || 'Someone';
           if (!targetFileId) return;
@@ -733,8 +812,118 @@ export const Room = () => {
     return () => clearTimeout(timer);
   }, [activeFile?.id, cursorPos.line, roomId, connectionState]);
 
+  useEffect(() => {
+    if (roomMode !== 'interview' || !interviewState) return;
+    setDisplayRemainingSec(Number(interviewState.remainingSeconds || 0));
+    if (interviewState.status !== 'live' || interviewState.durationMinutes <= 0) return;
+    const timer = setInterval(() => {
+      setDisplayRemainingSec((prev) => (prev > 0 ? prev - 1 : 0));
+    }, 1000);
+    return () => clearInterval(timer);
+  }, [roomMode, interviewState]);
+
+  useEffect(() => {
+    if (roomMode !== 'interview' || isOwner || lobbyStatus !== 'admitted' || interviewState?.status !== 'live') return;
+    let hiddenAt = 0;
+    const onVisibilityChange = () => {
+      const ws = socketRef.current;
+      if (!ws || ws.readyState !== WebSocket.OPEN) return;
+      if (document.hidden) {
+        hiddenAt = Date.now();
+        ws.send(JSON.stringify({
+          type: 'interview_activity',
+          eventType: 'tab_blur',
+          detail: 'Candidate switched browser tab or minimized window'
+        }));
+      } else if (hiddenAt > 0) {
+        const secs = Math.max(1, Math.round((Date.now() - hiddenAt) / 1000));
+        hiddenAt = 0;
+        ws.send(JSON.stringify({
+          type: 'interview_activity',
+          eventType: 'tab_return',
+          detail: `Returned to interview tab (away ${secs}s)`
+        }));
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    return () => document.removeEventListener('visibilitychange', onVisibilityChange);
+  }, [roomMode, isOwner, lobbyStatus, interviewState?.status]);
+
+  const handleInterviewAction = async (action: 'start' | 'pause' | 'resume' | 'extend' | 'end' | 'reopen', minutes = 10) => {
+    if (!token || !roomId || !isOwner || isUpdatingInterview) return;
+    setIsUpdatingInterview(true);
+    try {
+      const res = await fetch(`${API_URL}/api/interviews/${roomId}/state`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`
+        },
+        body: JSON.stringify({ action, minutes })
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Failed to update interview state');
+      if (data.interview) {
+        setInterviewState(data.interview);
+        setDisplayRemainingSec(Number(data.interview.remainingSeconds || 0));
+      }
+      if (action === 'end') showToast('Interview ended — candidate code locked to read-only');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Failed to update interview', 'error');
+    } finally {
+      setIsUpdatingInterview(false);
+    }
+  };
+
+  const handleAdmitCandidate = async (targetUserId?: string) => {
+    if (!token || !roomId || !isOwner || isUpdatingInterview) return;
+    setIsUpdatingInterview(true);
+    try {
+      const res = await fetch(`${API_URL}/api/interviews/${roomId}/admit`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`
+        },
+        body: JSON.stringify(targetUserId ? { userId: targetUserId } : { admitAll: true })
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Failed to admit candidate');
+      if (data.interview) {
+        setInterviewState(data.interview);
+        setDisplayRemainingSec(Number(data.interview.remainingSeconds || 0));
+      }
+      if (targetUserId) {
+        setWaitingCandidates((prev) => prev.filter((c) => c.userId !== targetUserId));
+      } else {
+        setWaitingCandidates([]);
+      }
+      showToast('Candidate admitted to interview');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Failed to admit candidate', 'error');
+    } finally {
+      setIsUpdatingInterview(false);
+    }
+  };
+
   const handleCodeChange = useCallback((newContent: string) => {
     if (!activeFile || userRole !== 'editor') return;
+
+    const prevLength = activeFile.content?.length || 0;
+    const insertedLen = newContent.length - prevLength;
+    if (
+      roomMode === 'interview' &&
+      !isOwner &&
+      interviewState?.status === 'live' &&
+      insertedLen > 120 &&
+      socketRef.current?.readyState === WebSocket.OPEN
+    ) {
+      socketRef.current.send(JSON.stringify({
+        type: 'interview_activity',
+        eventType: 'large_paste',
+        detail: `Inserted ${insertedLen} characters at once in ${activeFile.name}`
+      }));
+    }
 
     setFiles(prev => prev.map(file => {
       if (file.id === activeFile.id) {
@@ -1689,6 +1878,48 @@ export const Room = () => {
     return <FileIcon size={15} color={color} />;
   };
 
+  const formatTimer = (secs: number) => {
+    const safe = Math.max(0, Math.floor(secs));
+    const hrs = Math.floor(safe / 3600);
+    const mins = Math.floor((safe % 3600) / 60);
+    const rem = safe % 60;
+    const pad = (n: number) => String(n).padStart(2, '0');
+    return hrs > 0 ? `${hrs}:${pad(mins)}:${pad(rem)}` : `${pad(mins)}:${pad(rem)}`;
+  };
+
+  if (roomMode === 'interview' && lobbyStatus === 'waiting' && !isOwner) {
+    return (
+      <div style={{ display: 'flex', flexDirection: 'column', height: '100vh', width: '100vw', backgroundColor: 'var(--bg)', color: 'var(--text)' }}>
+        <Navbar user={user} roomTitle={roomTitle} onLogout={handleLogout} />
+        <div style={{ flex: 1, display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '24px' }}>
+          <div className="cs-modal" style={{ width: '100%', maxWidth: '440px', padding: '32px', textAlign: 'center', display: 'flex', flexDirection: 'column', gap: '16px', alignItems: 'center' }}>
+            <span className="cs-pill">
+              <span style={{ width: '7px', height: '7px', borderRadius: '50%', backgroundColor: 'var(--accent)' }} />
+              Interview Waiting Room
+            </span>
+            <h2 style={{ margin: 0, fontSize: '20px', fontWeight: 600 }}>{roomTitle}</h2>
+            <p style={{ margin: 0, fontSize: '13.5px', color: 'var(--text-secondary)', lineHeight: 1.6 }}>
+              Waiting for {ownerName || 'the interviewer'} to admit you. Once admitted, the coding prompt and editor will appear automatically.
+            </p>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '8px', fontSize: '12.5px', color: 'var(--text-secondary)' }}>
+              <span className="cs-spinner" />
+              <span>{connectionState === 'connected' ? 'Connected to waiting room' : 'Connecting...'}</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => (voice.voiceJoined ? voice.toggleMute() : voice.joinVoice())}
+              className="cs-btn-secondary"
+              style={{ height: '36px', padding: '0 16px', fontSize: '13px' }}
+            >
+              <MicIcon size={14} muted={voice.isMuted} />
+              <span>{voice.voiceJoined ? (voice.isMuted ? 'Mic ready (Muted)' : 'Mic ready (Live)') : 'Test Mic & Join Audio'}</span>
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
   return (
     <div style={{ display: 'flex', flexDirection: 'column', height: '100vh', width: '100vw', backgroundColor: 'var(--surface)', color: 'var(--text)', overflow: 'hidden' }}>
       <Navbar
@@ -1740,6 +1971,181 @@ export const Room = () => {
         onOpenTour={() => setShowRoomTour(true)}
         onLogout={handleLogout}
       />
+
+      {roomMode === 'interview' && interviewState && (
+        <div style={{
+          minHeight: '42px',
+          padding: '6px 14px',
+          backgroundColor: 'var(--chrome)',
+          borderBottom: '1px solid var(--border)',
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'space-between',
+          flexWrap: 'wrap',
+          gap: '10px',
+          fontSize: '12.5px'
+        }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
+            <span className="cs-pill">
+              <span style={{
+                width: '6px',
+                height: '6px',
+                borderRadius: '50%',
+                backgroundColor: interviewState.status === 'live'
+                  ? 'var(--success-dot)'
+                  : interviewState.status === 'paused'
+                    ? 'var(--warning-dot)'
+                    : 'var(--text-secondary)'
+              }} />
+              Interview · {interviewState.status === 'waiting' ? 'Waiting' : interviewState.status === 'live' ? 'Live' : interviewState.status === 'paused' ? 'Paused' : 'Ended'}
+            </span>
+
+            {interviewState.durationMinutes > 0 && (
+              <span style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: '5px',
+                fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace',
+                fontWeight: 600,
+                color: displayRemainingSec <= 300 && interviewState.status === 'live' ? '#f59e0b' : 'var(--text)'
+              }}>
+                <ClockIcon size={13} />
+                {formatTimer(displayRemainingSec)}
+              </span>
+            )}
+
+            {interviewState.status === 'ended' && !isOwner && (
+              <span style={{ display: 'inline-flex', alignItems: 'center', gap: '5px', color: 'var(--text-secondary)' }}>
+                <LockIcon size={13} />
+                Session ended · Editor locked (read-only)
+              </span>
+            )}
+
+            {isOwner && waitingCandidates.length > 0 && (
+              <div style={{ display: 'inline-flex', alignItems: 'center', gap: '8px', padding: '3px 10px', borderRadius: '999px', border: '1px solid var(--border-strong)', backgroundColor: 'var(--surface)' }}>
+                <span style={{ fontWeight: 500, color: 'var(--text)' }}>
+                  Waiting: {waitingCandidates.map((c) => c.name).join(', ')}
+                </span>
+                <button
+                  type="button"
+                  disabled={isUpdatingInterview}
+                  onClick={() => handleAdmitCandidate()}
+                  className="cs-btn-primary"
+                  style={{ height: '24px', padding: '0 10px', fontSize: '11.5px' }}
+                >
+                  <UserCheckIcon size={12} />
+                  <span>Admit & Start</span>
+                </button>
+              </div>
+            )}
+          </div>
+
+          <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
+            {isOwner && (
+              <>
+                {interviewState.status === 'waiting' && (
+                  <button
+                    type="button"
+                    disabled={isUpdatingInterview}
+                    onClick={() => handleInterviewAction('start')}
+                    className="cs-btn-primary"
+                    style={{ height: '28px', padding: '0 10px', fontSize: '12px' }}
+                  >
+                    <PlayIcon size={12} />
+                    <span>Start</span>
+                  </button>
+                )}
+                {interviewState.status === 'live' && (
+                  <button
+                    type="button"
+                    disabled={isUpdatingInterview}
+                    onClick={() => handleInterviewAction('pause')}
+                    className="cs-btn-secondary"
+                    style={{ height: '28px', padding: '0 10px', fontSize: '12px' }}
+                  >
+                    <PauseIcon size={12} />
+                    <span>Pause</span>
+                  </button>
+                )}
+                {interviewState.status === 'paused' && (
+                  <button
+                    type="button"
+                    disabled={isUpdatingInterview}
+                    onClick={() => handleInterviewAction('resume')}
+                    className="cs-btn-primary"
+                    style={{ height: '28px', padding: '0 10px', fontSize: '12px' }}
+                  >
+                    <PlayIcon size={12} />
+                    <span>Resume</span>
+                  </button>
+                )}
+                {interviewState.durationMinutes > 0 && interviewState.status !== 'ended' && (
+                  <button
+                    type="button"
+                    disabled={isUpdatingInterview}
+                    onClick={() => handleInterviewAction('extend', 10)}
+                    className="cs-btn-secondary"
+                    style={{ height: '28px', padding: '0 10px', fontSize: '12px' }}
+                  >
+                    +10m
+                  </button>
+                )}
+                {interviewState.status !== 'ended' ? (
+                  <button
+                    type="button"
+                    disabled={isUpdatingInterview}
+                    onClick={() => handleInterviewAction('end')}
+                    className="cs-btn-secondary"
+                    style={{ height: '28px', padding: '0 10px', fontSize: '12px', color: 'var(--danger-text)', borderColor: 'var(--danger-border)' }}
+                  >
+                    <LockIcon size={12} />
+                    <span>End Interview</span>
+                  </button>
+                ) : (
+                  <>
+                    <button
+                      type="button"
+                      disabled={isUpdatingInterview}
+                      onClick={() => handleInterviewAction('reopen')}
+                      className="cs-btn-secondary"
+                      style={{ height: '28px', padding: '0 10px', fontSize: '12px' }}
+                    >
+                      Reopen
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => navigate(`/interviews/${roomId}/review`)}
+                      className="cs-btn-primary"
+                      style={{ height: '28px', padding: '0 10px', fontSize: '12px' }}
+                    >
+                      Review & Scorecard
+                    </button>
+                  </>
+                )}
+              </>
+            )}
+
+            <button
+              type="button"
+              onClick={() => setShowRunnerPanel((prev) => !prev)}
+              className={showRunnerPanel ? 'cs-btn-primary' : 'cs-btn-secondary'}
+              style={{ height: '28px', padding: '0 10px', fontSize: '12px' }}
+            >
+              <TerminalIcon size={12} />
+              <span>Run Code</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setShowInterviewPanel((prev) => !prev)}
+              className={showInterviewPanel ? 'cs-btn-primary' : 'cs-btn-secondary'}
+              style={{ height: '28px', padding: '0 10px', fontSize: '12px' }}
+            >
+              <ClipboardIcon size={12} />
+              <span>{isOwner ? 'Prompt & Notes' : 'Problem'}</span>
+            </button>
+          </div>
+        </div>
+      )}
 
       {isAdminView && (
         <div
@@ -2083,7 +2489,29 @@ export const Room = () => {
               </div>
             )}
           </div>
+
+          {showRunnerPanel && roomId && token && (
+            <CodeRunnerPanel
+              roomId={roomId}
+              token={token}
+              files={files}
+              activeFile={activeFile}
+              onClose={() => setShowRunnerPanel(false)}
+            />
+          )}
         </main>
+
+        {roomMode === 'interview' && showInterviewPanel && interviewState && roomId && token && (
+          <InterviewPanel
+            roomId={roomId}
+            token={token}
+            isOwner={isOwner}
+            promptMarkdown={interviewState.promptMarkdown}
+            onPromptUpdated={(next) => setInterviewState((prev) => (prev ? { ...prev, promptMarkdown: next } : prev))}
+            liveActivity={liveActivity}
+            onClose={() => setShowInterviewPanel(false)}
+          />
+        )}
       </div>
 
       <footer data-tour="tour-status" style={{

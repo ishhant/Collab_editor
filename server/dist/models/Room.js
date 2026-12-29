@@ -16,6 +16,7 @@ const roomSchema = new mongoose_1.default.Schema({
     roomId: { type: String, required: true, unique: true },
     shareCode: { type: String, unique: true, sparse: true },
     name: { type: String, default: 'Untitled Workspace' },
+    mode: { type: String, enum: ['workspace', 'interview'], default: 'workspace' },
     createdBy: { type: mongoose_1.default.Schema.Types.ObjectId, ref: 'User' },
     githubRepo: { type: String, default: '' },
     githubBranch: { type: String, default: '' },
@@ -29,6 +30,19 @@ const roomSchema = new mongoose_1.default.Schema({
     lastOpenedByName: { type: String, default: '' },
     lastOpenedAt: { type: Date },
     lastEditedAt: { type: Date, default: Date.now },
+    interview: {
+        status: { type: String, enum: ['waiting', 'live', 'paused', 'ended'], default: 'waiting' },
+        durationMinutes: { type: Number, default: 45 },
+        remainingSeconds: { type: Number, default: 2700 },
+        lastResumedAt: { type: Date, default: null },
+        endedAt: { type: Date, default: null },
+        requireLobby: { type: Boolean, default: true },
+        allowGuestJoin: { type: Boolean, default: true },
+        admittedUserIds: { type: [String], default: [] },
+        promptMarkdown: { type: String, default: '' },
+        candidateName: { type: String, default: '' },
+        templateKind: { type: String, default: 'js-dsa' }
+    },
     files: [fileSchema]
 }, { timestamps: true });
 exports.RoomModel = mongoose_1.default.model('Room', roomSchema);
